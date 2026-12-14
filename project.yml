@@ -30,3 +30,4 @@ targets:
         SWIFT_VERSION: "5.0"
         ENABLE_HARDENED_RUNTIME: true
         CODE_SIGNING_ALLOWED: false   # scripts/build.sh signs
+        ENABLE_DEBUG_DYLIB: false     # a separate library will not load when signed without a certificate
