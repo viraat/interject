@@ -1,0 +1,32 @@
+name: Interject
+options:
+  bundleIdPrefix: tech.buildboring
+  deploymentTarget: { macOS: "26.0" }
+  createIntermediateGroups: true
+packages:
+  InterjectCore: { path: Core }
+targets:
+  Interject:
+    type: application
+    platform: macOS
+    sources: [App]
+    dependencies: [{ package: InterjectCore }]
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Interject
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        LSUIElement: true
+        LSMinimumSystemVersion: "26.0"
+        NSMicrophoneUsageDescription: Interject turns your speech into text on this Mac. Audio is never saved or sent anywhere.
+    entitlements:
+      path: App/Interject.entitlements
+      properties:
+        com.apple.security.device.audio-input: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: tech.buildboring.interject
+        SWIFT_VERSION: "5.0"
+        ENABLE_HARDENED_RUNTIME: true
+        CODE_SIGNING_ALLOWED: false   # scripts/build.sh signs
