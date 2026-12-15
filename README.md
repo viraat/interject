@@ -2,7 +2,9 @@
 
 A Mac menu bar app for dictating and typing at the same time. Speech is transcribed on this Mac with Cohere Transcribe 2; audio is never saved or sent anywhere.
 
-Press ⌥Space, talk, and type whenever you like. Press ⌥Space again (or ⌘↩) to insert the text into the app you were using, or esc to discard it.
+Click in any text box, press ⌥Space and talk. Words appear in that box as you say them. Type whenever you like, in the same box: say "Hi, my name is", type `Virat`, and keep talking. Press ⌥Space again to stop.
+
+Everything you type stays exactly as you typed it, and lands after what you had said so far. Every setting is in the menu bar menu.
 
 This is an early version, built and measured on an M1 Pro with macOS 27. It needs Apple silicon and macOS 26 or later, and is not affiliated with Cohere.
 
@@ -25,9 +27,9 @@ Then, in Terminal:
     cp -R build/Interject.app /Applications/
     open /Applications/Interject.app
 
-A waveform icon appears in the menu bar. Press ⌥Space to start. macOS asks for the microphone the first time you dictate, and for Accessibility the first time text is inserted. Until you allow Accessibility, the text is copied for you to paste.
+A waveform icon appears in the menu bar. Press ⌥Space to start. The first time, macOS asks for Accessibility, which Interject needs to type into other apps and to see when you type, and for the microphone. It watches the keyboard only while you dictate, and never stores or sends what you type.
 
-To save space, `scripts/setup-models.sh nano` installs only the small model (about 490 MB), which is enough for Fast mode.
+To save space, `scripts/setup-models.sh nano` installs only the small model (about 490 MB), which is all Fast, the default, needs.
 
 ### Update
 
@@ -47,10 +49,11 @@ Quit Interject, then delete `/Applications/Interject.app` and `~/Library/Applica
 
 ## How it works
 
-- `Core/LiveSession` finds speech (Silero VAD) and cuts it into segments. The model does not stream, so the open segment is transcribed again from its start every 0.3 s; words two passes agree on are shown as settled. A segment closes at a 0.8 s pause, at a keystroke, or at 12 s, and gets one final pass.
-- `Core/TranscriptDocument` anchors each segment to a place in the text, so late words land before what was typed after them. Text the user has edited is never rewritten.
-- `Core/Corrections` remembers one-word fixes to names and applies them to later speech.
-- `App/` is the box, menu, shortcut, microphone and pasting.
+- `Core/LiveSession` finds speech (Silero VAD) and cuts it into segments. The model does not stream, so the open segment is transcribed again from its start every 0.3 s; words two passes agree on are settled. A segment closes at a 0.8 s pause, at a keystroke, or at 12 s, and gets one final pass.
+- `Core/Weaver` decides what to type and when. It only adds text at the caret and never rewrites any, so it types settled words. A key pressed while speech is still being worked out waits a moment (at most 1.2 s) so that it lands after what was said before it. Speech waits while you are in the middle of typing a word.
+- `Core/Corrections` remembers names you backspace over and retype while dictating, and applies them to later speech.
+- `App/Platform/Typist` types into the app in front and passes your own keys on in order. Spoken words are kept back while the caret is not in a text box.
+- `App/` is the menu, shortcut and microphone.
 
 The engine is [cohere-metal](https://github.com/BradleyFarquharson/cohere-metal) (MIT), pinned to one commit. Weights are Cohere's (Apache 2.0), converted by Muesli-HQ and checked by hash. Silero VAD (MIT) is converted by FluidInference.
 
@@ -59,7 +62,7 @@ The engine is [cohere-metal](https://github.com/BradleyFarquharson/cohere-metal)
     cd Core && swift test                     # FUZZ=300000 for a long run
     swift run -c release replay ../App/Resources/silero-vad.mlmodelc <live model> <final model> clip.wav
 
-A debug build (`CONFIG=Debug scripts/build.sh`) has a `--demo` mode that runs the real box on a recording with simulated typing; see `App/Demo.swift`.
+A debug build (`CONFIG=Debug scripts/build.sh`) has a `--demo` mode that dictates a recording into a real app with simulated key presses; see `App/Demo.swift`.
 
 ## License
 

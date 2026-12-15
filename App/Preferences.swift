@@ -3,17 +3,10 @@ import InterjectCore
 import Foundation
 
 enum ModelMode: String, CaseIterable, Codable {
-    case fast, balanced, full
-    var title: String { switch self { case .fast: "Fast"; case .balanced: "Balanced"; case .full: "Full" } }
-    var detail: String {
-        switch self {
-        case .fast: "Nano only. Quickest, and lightest on battery."
-        case .balanced: "Nano while you speak, then the full model rewrites each sentence."
-        case .full: "The full model throughout. Most accurate, with about three times the GPU use."
-        }
-    }
-    var live: String { self == .full ? "full" : "nano" }
-    var final: String { self == .fast ? "nano" : "full" }
+    case fast, full
+    var title: String { self == .fast ? "Fast" : "Full" }
+    var detail: String { self == .fast ? "Quickest, and light on battery" : "Slightly more accurate, about three times the GPU use" }
+    var folder: String { self == .fast ? "nano" : "full" }
 }
 
 @MainActor final class Preferences: ObservableObject {
@@ -32,16 +25,16 @@ enum ModelMode: String, CaseIterable, Codable {
             UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(T.self, from: $0) } ?? fallback
         }
         hotKey = load("hotKey", .standard)
-        mode = load("mode", .balanced)
+        mode = load("mode", .fast)
         language = load("language", "en")
         removeFillers = load("removeFillers", true)
         corrections = load("corrections", Corrections())
-        if !isInstalled(mode), isInstalled(.fast) { mode = .fast }
+        if !isInstalled(mode), let other = ModelMode.allCases.first(where: isInstalled) { mode = other }
     }
 
     private func save(_ v: some Encodable, _ key: String) { store.set(try? JSONEncoder().encode(v), forKey: key) }
 
     func isInstalled(_ mode: ModelMode) -> Bool {
-        Set([mode.live, mode.final]).allSatisfy { FileManager.default.fileExists(atPath: Self.models.appending(path: "\($0)/weights.bin").path) }
+        FileManager.default.fileExists(atPath: Self.models.appending(path: "\(mode.folder)/weights.bin").path)
     }
 }

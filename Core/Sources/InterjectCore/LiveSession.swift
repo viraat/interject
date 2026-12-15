@@ -16,6 +16,7 @@ public final class LiveSession {
         case began(id: Int)
         case partial(id: Int, text: String, stableWords: Int)
         case final(id: Int, text: String, joinsNext: Bool)
+        case cut(before: Int)              // answers `cut(at:)`: segments numbered below this were spoken before it
         case speaking(Bool)
         case failed(String)
     }
@@ -58,21 +59,24 @@ public final class LiveSession {
             guard !stopped else { return }
             samples += new
             while (probs.count + 1) * Self.frame <= end { step() }
-            if let c = pendingCut, end >= c + Self.rate / 10 { pendingCut = nil; applyCut(c) }
+            if let c = pendingCut, end >= c + Self.rate / 10 { applyCut(c) }
             schedule()
             trim()
         }
     }
 
-    /// The user typed at this sample: speech up to here belongs before what they typed.
+    /// The user typed at this sample: speech up to here belongs before what they typed. Answered with `.cut`.
     public func cut(at sample: Int) {
-        state.async { [self] in if open != nil, pendingCut == nil { pendingCut = sample } }
+        state.async { [self] in
+            if open == nil || stopped { emit(.cut(before: nextID)) } else if pendingCut == nil { pendingCut = sample }
+        }
     }
 
     /// Closes the last segment and calls back once every final text has been delivered.
     public func stop(_ done: @escaping () -> Void) {
         state.async { [self] in
             if let o = open { close(at: end, o, joins: false) }
+            if pendingCut != nil { pendingCut = nil; emit(.cut(before: nextID)) }
             stopped = true
             if finals == 0 { done() } else { drained = done }
         }
@@ -109,7 +113,7 @@ public final class LiveSession {
     }
 
     private func close(at stop: Int, _ o: Open, joins: Bool) {
-        open = nil; run = 0; pendingCut = nil
+        open = nil; run = 0
         let stop = min(max(stop, o.start), end)
         floor = stop
         let audio = Array(samples[(o.start - base)..<(stop - base)])
@@ -128,19 +132,21 @@ public final class LiveSession {
 
     /// Whether the live text, which ran on past a split, had a sentence end where `text` stops.
     static func sentenceEnds(_ text: String, within words: [String]) -> Bool {
-        let t = text.split(separator: " ").suffix(2).map { TranscriptDocument.key(String($0)) }
+        let t = text.split(separator: " ").suffix(2).map { Weaver.key(String($0)) }
         guard !t.isEmpty, words.count > t.count else { return false }
         // The last word is skipped: the model ends nearly every clip with a full stop.
         for i in stride(from: words.count - 2, through: t.count - 1, by: -1)
-            where words[(i - t.count + 1)...i].map(TranscriptDocument.key) == t { return ".?!".contains(words[i].last!) }
+            where words[(i - t.count + 1)...i].map(Weaver.key) == t { return ".?!".contains(words[i].last!) }
         return false
     }
 
     private func applyCut(_ at: Int) {
-        guard let o = open, at > o.start else { return }   // typed before this speech began
+        pendingCut = nil
+        guard let o = open, at > o.start else { return emit(.cut(before: open?.id ?? nextID)) }   // typed before this speech began
         let (c, _) = quietest(from: max(o.start, at - Self.rate / 2), to: min(end, at + Self.rate / 10))
         let talking = o.lastSpeech >= c   // in a pause, the split falls after the last speech
         close(at: c, o, joins: talking)
+        emit(.cut(before: nextID))
         if talking { begin(at: c, speech: o.lastSpeech) } else { emit(.speaking(false)) }
     }
 
@@ -172,7 +178,7 @@ public final class LiveSession {
                 guard let text, var now = open, now.id == o.id else { return }
                 let w = text.split(separator: " ").map(String.init)
                 var k = 0
-                while k < w.count, k < now.words.count, TranscriptDocument.key(w[k]) == TranscriptDocument.key(now.words[k]) { k += 1 }
+                while k < w.count, k < now.words.count, Weaver.key(w[k]) == Weaver.key(now.words[k]) { k += 1 }
                 now.stable = min(max(now.stable, k), w.count); now.words = w; now.passEnd = upTo
                 open = now
                 emit(.partial(id: o.id, text: text, stableWords: now.stable))
