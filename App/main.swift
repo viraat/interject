@@ -13,6 +13,25 @@ import ServiceManagement
         let menu = NSMenu(); menu.delegate = self; menu.autoenablesItems = false; item.menu = menu
         dictation.onChange = { [weak self] in self?.icon() }
         icon()
+#if DEBUG
+        if CommandLine.arguments.count > 2, CommandLine.arguments[1] == "--indicator" {   // --indicator outdir: pictures of the pill
+            let out = URL(fileURLWithPath: CommandLine.arguments[2])
+            let modes: [(String, Indicator.Mode)] = [
+                ("starting", .starting),
+                ("listening", .listening(preview: "", typing: false)),
+                ("preview", .listening(preview: "My name is", typing: false)),
+                ("typing", .listening(preview: "", typing: true)),
+                ("finishing", .finishing),
+                ("warning", .warning("Click in a text box to continue")),
+            ]
+            for (name, mode) in modes {
+                for dark in [false, true] {
+                    dictation.indicator.snapshot(mode, levels: [0.2, 0.7, 1, 0.5, 0.3], dark: dark, to: out.appending(path: "\(name)-\(dark ? "dark" : "light").png"))
+                }
+            }
+            exit(0)
+        }
+#endif
         prefs.$hotKey.sink { [weak self] in self?.register($0) }.store(in: &watching)
         prefs.$mode.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in
             guard let self, dictation.state == .idle, prefs.isInstalled(prefs.mode) else { return }
@@ -61,10 +80,15 @@ import ServiceManagement
         }
 
         m.addItem(.sectionHeader(title: "Settings"))
+        let idle = dictation.state == .idle
         let names = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"].map { ($0, Self.name($0)) }.sorted { $0.1 < $1.1 }
-        m.addItem(sub("Language: \(Self.name(prefs.language))", names.map { entry($0.1, #selector(pickLanguage), $0.0, on: prefs.language == $0.0) }))
-        m.addItem(entry("Change Shortcut…", Typist.isTrusted && dictation.state == .idle ? #selector(record) : nil))
-        m.addItem(entry("Remove Ums and False Starts", #selector(toggleFillers), on: prefs.removeFillers))
+        m.addItem(sub("Language: \(Self.name(prefs.language))", names.map { entry($0.1, idle ? #selector(pickLanguage) : nil, $0.0, on: prefs.language == $0.0) }))
+        m.addItem(entry("Change Shortcut…", Typist.isTrusted && idle ? #selector(record) : nil))
+        m.addItem(entry("Remove Ums and False Starts", idle ? #selector(toggleFillers) : nil, on: prefs.removeFillers))
+        m.addItem(entry("Quicker Words", idle && prefs.mode == .fast ? #selector(toggleQuick) : nil, on: prefs.quickWords,
+                        detail: "About a quarter of a second sooner, a few more mistakes"))
+        m.addItem(entry("Show Listening Window", #selector(toggleIndicator), on: prefs.showIndicator))
+        m.addItem(entry("Play Start and Stop Sounds", #selector(toggleSounds), on: prefs.playSounds))
         let words = prefs.corrections.entries.sorted { $0.key < $1.key }
         m.addItem(sub("Learned Words", words.isEmpty
             ? [entry("None yet", detail: "Backspace over a misheard name and retype it")]
@@ -93,6 +117,9 @@ import ServiceManagement
     @objc private func pickModel(_ i: NSMenuItem) { if let m = (i.representedObject as? String).flatMap(ModelMode.init) { prefs.mode = m } }
     @objc private func pickLanguage(_ i: NSMenuItem) { if let l = i.representedObject as? String { prefs.language = l } }
     @objc private func toggleFillers() { prefs.removeFillers.toggle() }
+    @objc private func toggleQuick() { prefs.quickWords.toggle() }
+    @objc private func toggleIndicator() { prefs.showIndicator.toggle(); dictation.showIndicator() }
+    @objc private func toggleSounds() { prefs.playSounds.toggle() }
     @objc private func forget(_ i: NSMenuItem) { if let w = i.representedObject as? String { prefs.corrections.entries[w] = nil } }
     @objc private func toggleLogin() {
         let app = SMAppService.mainApp

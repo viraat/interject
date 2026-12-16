@@ -4,9 +4,10 @@ import InterjectCore
 /// One dictation at a time: listens, and types into the app in front as words settle.
 @MainActor final class Dictation {
     enum State { case idle, starting, listening, finishing }
-    private(set) var state = State.idle { didSet { onChange?() } }
+    private(set) var state = State.idle { didSet { onChange?(); showIndicator() } }
     /// Something the user should know, shown in the menu and as a warning icon.
-    private(set) var notice: String? { didSet { if notice != oldValue { onChange?() } } }
+    private(set) var notice: String? { didSet { if notice != oldValue { onChange?(); showIndicator() } } }
+    let indicator = Indicator()
     var onChange: (() -> Void)?
     private(set) var last = ""
     /// While our own menu is open, typed words would go to it.
@@ -21,6 +22,29 @@ import InterjectCore
     private var generation = 0   // drops late events from an earlier dictation
     private var ordinary: [String: Bool] = [:]
     private static let noBox = "Click in a text box to continue"
+    private static let passwordBox = "Password field — dictation paused"
+    private var askedForTrust = false
+    private let warmQueue = DispatchQueue(label: "Interject.Warm", qos: .utility)
+    private var lastWarm = 0.0
+
+    /// The floating pill: shown while starting, listening, and finishing, with live preview or any warning.
+    func showIndicator() {
+        guard prefs.showIndicator, state != .idle else { return indicator.hide() }
+        switch state {
+        case .idle: indicator.hide()
+        case .starting: indicator.show(.starting)
+        case .finishing: indicator.show(.finishing)
+        case .listening:
+            if let notice { indicator.show(.warning(notice)) }
+            else { indicator.show(.listening(preview: weaver.pendingText, typing: weaver.isTyping || weaver.isHolding)) }
+        }
+    }
+    private let startSound = NSSound(named: "Tink"), stopSound = NSSound(named: "Pop")
+
+    private func play(_ s: NSSound?) {
+        guard prefs.playSounds, let s else { return }
+        s.stop(); s.volume = 0.35; s.play()
+    }
 
     init() {
 #if DEBUG
@@ -58,7 +82,7 @@ import InterjectCore
         do {
             guard prefs.isInstalled(prefs.mode) else { throw Problem("The speech models are not installed. Run scripts/setup-models.sh.") }
             guard Typist.isTrusted else {
-                Typist.requestTrust()
+                if !askedForTrust { askedForTrust = true; Typist.requestTrust() }   // once: after that, the menu has a button
                 throw Problem("Allow Interject under Accessibility, so it can type for you")
             }
             if capture is AudioCapture, await !AudioCapture.requestPermission() {
@@ -73,15 +97,23 @@ import InterjectCore
             weaver.isOrdinaryWord = { [weak self] w in MainActor.assumeIsolated { self?.isOrdinary(w) ?? false } }
             placeRead = 0
             let vad = try SileroDetector(url: Bundle.main.url(forResource: "silero-vad", withExtension: "mlmodelc")!)
-            let s = LiveSession(live: e, final: e, vad: vad) { [weak self] e in
+            let s = LiveSession(live: e, final: e, vad: vad, options: speed()) { [weak self] e in
                 DispatchQueue.main.async { MainActor.assumeIsolated { self?.receive(e, g) } }
             }
             session = s
-            capture.onSamples = { s.append($0) }
+            capture.onSamples = { [weak self] samples in
+                s.append(samples)
+                let rms = (samples.reduce(0) { $0 + $1 * $1 } / Float(max(samples.count, 1))).squareRoot()
+                let level = min(1, max(0, (20 * log10(max(rms, 1e-6)) + 55) / 40))   // about -55 to -15 dB
+                DispatchQueue.main.async { MainActor.assumeIsolated { self?.indicator.level(level) } }
+            }
             try capture.start()
             let t = Timer(timeInterval: 0.04, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.pump() } }
             RunLoop.main.add(t, forMode: .common)
             timer = t
+            lastWarm = ProcessInfo.processInfo.systemUptime
+            warmQueue.async { e.warmIfIdle() }
+            play(startSound)
             state = .listening
         } catch {
             typist.stop()
@@ -90,6 +122,17 @@ import InterjectCore
             NSSound.beep()
             state = .idle
         }
+    }
+
+    /// Nano can say when each word ended, so it checks every 0.1 s and types a word once it ended a moment ago.
+    /// Without word times, checks that close together often agree on a half-heard word, so they stay 0.3 s apart.
+    /// Measured on 3.5 minutes of LibriSpeech on an M1 Pro: words appear 0.36 s after they are said (0.42 s by
+    /// agreement alone) with the same accuracy, or 0.26 s with Quicker Words at about one more wrong word in a hundred.
+    private func speed() -> LiveSession.Options {
+        var o = LiveSession.Options()
+        guard prefs.mode == .fast, prefs.language != "zh", prefs.language != "ja" else { return o }
+        o.interval = 0.1; o.tail = 0.3; o.settle = prefs.quickWords ? 0.15 : 0.25
+        return o
     }
 
     private func receive(_ e: LiveSession.Event, _ g: Int) {
@@ -103,13 +146,23 @@ import InterjectCore
     private func pump() {
         guard session != nil else { return }
         typist.drain()
-        guard weaver.hasSpeech || weaver.isHolding, !isMenuOpen else { return }
-        if !weaver.isHolding {
-            guard ProcessInfo.processInfo.systemUptime > settled else { return }   // the app is still moving the caret
-            look()
-            guard place.canType else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if state == .listening, !weaver.hasSpeech, now - lastWarm >= 2.0, let e = engine?.value {
+            lastWarm = now
+            warmQueue.async { e.warmIfIdle() }
         }
-        typist.perform(weaver.advance(to: ProcessInfo.processInfo.systemUptime))
+        guard !isMenuOpen else { return }
+        if weaver.hasSpeech || weaver.isHolding {
+            if !weaver.isHolding {
+                guard now > settled else { showIndicator(); return }   // the app is still moving the caret
+                look()
+                guard place.canType else { showIndicator(); return }
+            }
+            typist.perform(weaver.advance(to: now))
+        } else if weaver.isTyping {
+            _ = weaver.advance(to: now)   // clears `isTyping` once the pause after typing ends
+        }
+        showIndicator()
     }
 
     /// Finds out where the caret is, at most a few times a second.
@@ -122,7 +175,11 @@ import InterjectCore
 #endif
             if place.canType { weaver.setContext(place.before) }
         }
-        if place.canType { if notice == Self.noBox { notice = nil } } else { notice = Self.noBox }
+        if place.canType {
+            if notice == Self.noBox || notice == Self.passwordBox { notice = nil }
+        } else {
+            notice = place.password ? Self.passwordBox : Self.noBox
+        }
     }
 
     /// A key or click from the user. Returns true if it has to wait.
@@ -139,12 +196,14 @@ import InterjectCore
         if k == .other { placeRead = 0; settled = ProcessInfo.processInfo.systemUptime + 0.15 }
         if r.cut { session.cut(at: capture.sampleIndex(at: t)) }
         if !r.output.isEmpty { DispatchQueue.main.async { [self] in typist.perform(r.output) } }   // once the key is queued
+        showIndicator()
         return r.hold
     }
 
     func finish() {
         guard state == .listening, let session else { return }
         state = .finishing
+        play(stopSound)
         capture.stop()
         let g = generation
         session.stop { [weak self] in

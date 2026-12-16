@@ -7,7 +7,7 @@ public protocol SpeechEngine: AnyObject {
     func transcribe(_ samples: [Float]) throws -> String
 }
 
-public final class CohereEngine: SpeechEngine {
+public final class CohereEngine: SpeechEngine, @unchecked Sendable {
     private let engine: Engine
     private let lock = NSLock()   // the engine handles one clip at a time, and a discarded session may still be finishing
     public var language: String
@@ -24,7 +24,41 @@ public final class CohereEngine: SpeechEngine {
         lock.lock(); defer { lock.unlock() }
         return try engine.transcribe(samples, mode: clean ? .clean : .verbatim, language: language).text
     }
+
+    /// Lightly warms GPU clocks when idle, without ever delaying a real transcription.
+    public func warmIfIdle() {
+        guard lock.try() else { return }
+        defer { lock.unlock() }
+        try? engine.keepWarm()
+    }
+
+    private var canTime = true   // only Nano has the word timing heads, and not for Chinese or Japanese
+
+    public func transcribeTimed(_ samples: [Float]) throws -> (text: String, ends: [Double]?) {
+        lock.lock(); defer { lock.unlock() }
+        let mode: Engine.Mode = clean ? .clean : .verbatim
+        guard canTime, language != "zh", language != "ja" else { return (try engine.transcribe(samples, mode: mode, language: language).text, nil) }
+        let t: Engine.Transcript
+        do { t = try engine.transcribe(samples, mode: mode, language: language, timestamps: true) }
+        catch EngineError.badModel { canTime = false; return (try engine.transcribe(samples, mode: mode, language: language).text, nil) }
+        // Timed words are the words of the text that have a letter or digit; the others take the time before them.
+        var ends: [Double] = [], i = 0, last = 0.0
+        for w in t.text.split(whereSeparator: \.isWhitespace) {
+            if w.contains(where: { $0.isLetter || $0.isNumber }) {
+                guard i < t.words.count else { return (t.text, nil) }
+                last = t.words[i].end; i += 1
+            }
+            ends.append(last)
+        }
+        return (t.text, t.alignmentError == nil && i == t.words.count ? ends : nil)
+    }
 }
+
+public protocol SpeechEngineTiming {
+    /// The text, and when each of its space-separated words ends, in seconds from the start; nil if not known.
+    func transcribeTimed(_ samples: [Float]) throws -> (text: String, ends: [Double]?)
+}
+extension CohereEngine: SpeechEngineTiming {}
 
 public protocol VoiceDetector: AnyObject {
     /// Probability of speech in the next `VoiceActivity.frame` samples.

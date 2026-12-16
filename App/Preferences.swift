@@ -18,6 +18,9 @@ enum ModelMode: String, CaseIterable, Codable {
     @Published var mode: ModelMode { didSet { save(mode, "mode") } }
     @Published var language: String { didSet { save(language, "language") } }
     @Published var removeFillers: Bool { didSet { save(removeFillers, "removeFillers") } }
+    @Published var playSounds: Bool { didSet { save(playSounds, "playSounds") } }
+    @Published var quickWords: Bool { didSet { save(quickWords, "quickWords") } }
+    @Published var showIndicator: Bool { didSet { save(showIndicator, "showIndicator") } }
     @Published var corrections: Corrections { didSet { save(corrections, "corrections") } }
 
     private init() {
@@ -28,6 +31,9 @@ enum ModelMode: String, CaseIterable, Codable {
         mode = load("mode", .fast)
         language = load("language", "en")
         removeFillers = load("removeFillers", true)
+        playSounds = load("playSounds", true)
+        quickWords = load("quickWords", true)
+        showIndicator = load("showIndicator", true)
         corrections = load("corrections", Corrections())
         if !isInstalled(mode), let other = ModelMode.allCases.first(where: isInstalled) { mode = other }
     }

@@ -119,6 +119,7 @@ import InterjectCore
         }
         var n = 0, c = [UniChar](repeating: 0, count: 8)
         e.keyboardGetUnicodeString(maxStringLength: 8, actualStringLength: &n, unicodeString: &c)
+        guard n > 0 else { return nil }   // dead keys produce no characters yet
         let t = String(utf16CodeUnits: c, count: n)
         // Arrows, escape, tab and function keys have control or private-use characters.
         return t.unicodeScalars.contains { $0.value < 32 || $0.value == 127 || (0xF700...0xF8FF).contains($0.value) } ? .other : .text(t)
@@ -160,17 +161,21 @@ import InterjectCore
     func place() -> Place {
         if IsSecureEventInputEnabled() { return Place(canType: false, password: true) }
         let system = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(system, 0.15)
+        AXUIElementSetMessagingTimeout(system, 0.06)
         var v: CFTypeRef?
         guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &v) == .success, let v else { return Place(canType: true) }
         let box = v as! AXUIElement
-        AXUIElementSetMessagingTimeout(box, 0.15)
+        AXUIElementSetMessagingTimeout(box, 0.06)
         func get(_ a: String) -> CFTypeRef? { var r: CFTypeRef?; return AXUIElementCopyAttributeValue(box, a as CFString, &r) == .success ? r : nil }
         let role = get(kAXRoleAttribute) as? String ?? ""
-        var settable = DarwinBoolean(false)
-        if ![kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role) {
-            AXUIElementIsAttributeSettable(box, kAXValueAttribute as CFString, &settable)
-            let text = settable.boolValue && get(kAXSelectedTextRangeAttribute) != nil
+        let subrole = get(kAXSubroleAttribute) as? String ?? ""
+        if subrole == kAXSecureTextFieldSubrole { return Place(canType: false, password: true) }
+        if ![kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, "AXSearchField"].contains(role), subrole != kAXSearchFieldSubrole {
+            let editable = (get("AXEditable") as? Bool) == true
+            var valueSettable = DarwinBoolean(false), rangeSettable = DarwinBoolean(false)
+            AXUIElementIsAttributeSettable(box, kAXValueAttribute as CFString, &valueSettable)
+            AXUIElementIsAttributeSettable(box, kAXSelectedTextRangeAttribute as CFString, &rangeSettable)
+            let text = editable || rangeSettable.boolValue || (valueSettable.boolValue && get(kAXSelectedTextRangeAttribute) != nil)
             if !text, !role.isEmpty, role != kAXUnknownRole { return Place(canType: false) }
         }
         var caret = CFRange(), before: String?
@@ -179,7 +184,13 @@ import InterjectCore
                 let n = min(caret.location, 40)
                 var want = CFRange(location: caret.location - n, length: n), s: CFTypeRef?
                 if let p = AXValueCreate(.cfRange, &want),
-                   AXUIElementCopyParameterizedAttributeValue(box, kAXStringForRangeParameterizedAttribute as CFString, p, &s) == .success { before = s as? String }
+                   AXUIElementCopyParameterizedAttributeValue(box, kAXStringForRangeParameterizedAttribute as CFString, p, &s) == .success {
+                    before = s as? String
+                } else if let full = get(kAXValueAttribute) as? String, full.utf16.count <= 8000, caret.location <= full.utf16.count {
+                    let end = full.utf16.index(full.utf16.startIndex, offsetBy: caret.location)
+                    let start = full.utf16.index(end, offsetBy: -min(caret.location, 40))
+                    before = String(full.utf16[start..<end])
+                }
             }
         }
         return Place(canType: true, before: before)

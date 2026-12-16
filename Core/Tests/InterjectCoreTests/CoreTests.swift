@@ -103,6 +103,32 @@ final class WeaverTests: XCTestCase {
     func testJapaneseHasNoSpaces() {
         var d = Desk(); d.begin(0); d.end(0, "今日は。"); d.begin(1); d.end(1, "元気です。"); XCTAssertEqual(d.box, "今日は。元気です。")
     }
+    func testPendingTextAndQuickResumeAfterTypingName() {
+        var d = Desk()
+        d.begin(0); d.say(0, "My name is", 2)
+        XCTAssertEqual(d.box, "My name")
+        XCTAssertEqual(d.w.pendingText, "is")
+        d.type("V"); d.cut(1); d.end(0, "My name is.", joins: false)
+        XCTAssertEqual(d.box, "My name is V")
+        XCTAssertEqual(d.w.pendingText, "")
+        XCTAssertTrue(d.w.isTyping)
+        d.type("irat")
+        d.begin(1); d.say(1, "And I work", 2)
+        XCTAssertEqual(d.box, "My name is Virat", "speech waits while typing")
+        XCTAssertEqual(d.w.pendingText, "And I work")
+        d.tick(0.46)
+        XCTAssertFalse(d.w.isTyping)
+        XCTAssertEqual(d.box, "My name is Virat and I")
+        XCTAssertEqual(d.w.pendingText, "work")
+
+        // Typing a word with a trailing space lets speech resume even faster (0.2 s).
+        var d2 = Desk()
+        d2.begin(0); d2.end(0, "My name is."); d2.type("Virat ")
+        d2.begin(1); d2.say(1, "And I work", 3)
+        XCTAssertEqual(d2.box, "My name is Virat ")
+        d2.tick(0.21)
+        XCTAssertEqual(d2.box, "My name is Virat and I work")
+    }
     /// Whatever the timing: typed keys stay in order and unbroken, spoken words stay in order, none lost or repeated.
     func testRandomInterleaving() {
         for seed in 1...UInt64(ProcessInfo.processInfo.environment["FUZZ"] ?? "5000")! {
@@ -194,6 +220,58 @@ final class SessionTests: XCTestCase {
     func testPauseSplits() { XCTAssertEqual(run([(1, 0), (2, 1), (1.5, 0), (1, 1), (1, 0)]), ["0:n20", "1:n10"]) }
     func testShortPauseDoesNot() { XCTAssertEqual(run([(1, 0), (1, 1), (0.5, 0), (1, 1), (1, 0)]), ["0:n20"]) }
     func testTypingCuts() { XCTAssertEqual(run([(1, 0), (1, 1), (0.4, 0), (1, 1), (1, 0)], cuts: [2.2]), ["0:n10", "1:n10"]) }
+    func testCutRightAfterWordDoesNotStealLastWord() {
+        // Brief gap (0.25 s) before a short last word (0.15 s), then a keystroke 0.05 s later:
+        // cutting must keep the last word before the keystroke rather than jumping back into the earlier gap.
+        let r = run([(0.5, 0), (0.4, 1), (0.25, 0), (0.15, 1), (0.05, 0), (0.5, 0)], cuts: [1.35])
+        XCTAssertEqual(r.count, 1, "last word must not be split into a trailing segment: \(r)")
+        XCTAssertEqual(r[0], "0:n5")
+    }
+    func testCutReusesLivePassWhenAlreadySilent() {
+        final class Spy: SpeechEngine {
+            var calls = 0
+            func transcribe(_ s: [Float]) -> String { calls += 1; return "hello world" }
+        }
+        let spy = Spy(), liveDone = expectation(description: "live"), finalDone = expectation(description: "final")
+        var o = LiveSession.Options(); o.interval = 0.02; o.tail = 0.3
+        var finals: [String] = []
+        let s = LiveSession(live: spy, final: spy, vad: Level(), options: o) {
+            if case .partial = $0 { liveDone.fulfill() }
+            if case let .final(_, t, _) = $0 { finals.append(t); finalDone.fulfill() }
+        }
+        liveDone.assertForOverFulfill = false
+        // 0.5 s speech followed by 0.25 s silence -> live pass covers all speech + >100 ms trailing silence.
+        s.append([Float](repeating: 1, count: 8000) + [Float](repeating: 0, count: 4000))
+        wait(for: [liveDone], timeout: 2)
+        let beforeCut = spy.calls
+        s.cut(at: 12000)
+        wait(for: [finalDone], timeout: 2)
+        XCTAssertEqual(finals, ["hello world"])
+        XCTAssertEqual(spy.calls, beforeCut, "should reuse the completed live pass instead of re-transcribing")
+    }
+    func testTimedWordSettling() {
+        final class TimedMock: SpeechEngine, SpeechEngineTiming {
+            func transcribe(_ s: [Float]) -> String { "one two three" }
+            func transcribeTimed(_ s: [Float]) -> (text: String, ends: [Double]?) {
+                ("one two three", [0.25, 0.55, 0.95])
+            }
+        }
+        let e = TimedMock(), settled = expectation(description: "settled")
+        settled.assertForOverFulfill = false
+        var o = LiveSession.Options(); o.interval = 0.02; o.settle = 0.25; o.agree = true
+        var maxStable = 0
+        let s = LiveSession(live: e, final: e, vad: Level(), options: o) {
+            if case let .partial(_, _, k) = $0 {
+                maxStable = max(maxStable, k)
+                if k == 2 { settled.fulfill() }
+            }
+        }
+        // 1.0 s clip (0.25 s pre-roll doesn't apply at 0): done = 1.0 - 0.25 = 0.75 -> first 2 words (0.25, 0.55) settle, 3rd (0.95) does not.
+        s.append([Float](repeating: 1, count: 16000))
+        for _ in 0..<10 { Thread.sleep(forTimeInterval: 0.03); s.append([Float](repeating: 1, count: 160)) }
+        wait(for: [settled], timeout: 2)
+        XCTAssertEqual(maxStable, 2)
+    }
     func testCutFromBeforeTheSegmentIsIgnored() {
         let e = Count(), done = expectation(description: "done"); var out: [String] = []
         let s = LiveSession(live: e, final: e, vad: Level()) { if case let .final(id, t, _) = $0 { out.append("\(id):\(t)") } }

@@ -11,6 +11,12 @@ final class Timed: SpeechEngine {
     init(_ e: SpeechEngine) { self.e = e }
     func transcribe(_ s: [Float]) throws -> String { let t = Date(); defer { ms.append(-t.timeIntervalSinceNow * 1000) }; return try e.transcribe(s) }
 }
+extension Timed: SpeechEngineTiming {
+    func transcribeTimed(_ s: [Float]) throws -> (text: String, ends: [Double]?) {
+        let t = Date(); defer { ms.append(-t.timeIntervalSinceNow * 1000) }
+        return try (e as? SpeechEngineTiming)?.transcribeTimed(s) ?? (e.transcribe(s), nil)
+    }
+}
 let tl = Timed(live), tf = final === live ? tl : Timed(final)
 let f = try AVAudioFile(forReading: URL(fileURLWithPath: a[4]), commonFormat: .pcmFormatFloat32, interleaved: false)
 let b = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: AVAudioFrameCount(f.length))!
@@ -18,6 +24,12 @@ try f.read(into: b)
 let pcm = Array(UnsafeBufferPointer(start: b.floatChannelData![0], count: Int(b.frameLength)))
 var opt = LiveSession.Options(), wopt = Weaver.Options()
 if a.count > 5 { opt.interval = Double(a[5])! }
+let env = ProcessInfo.processInfo.environment
+if let v = env["PAUSE"].flatMap(Double.init) { opt.pause = v }
+if let v = env["TAIL"].flatMap(Double.init) { opt.tail = v }
+if let v = env["SETTLE"].flatMap(Double.init) { opt.settle = v }
+if env["AGREE"] == "0" { opt.agree = false }
+if let v = env["MAXLEN"].flatMap(Double.init) { opt.maxLength = v }
 if a.count > 6 { wopt.holdBack = Int(a[6])! }
 var weaver = Weaver(options: wopt), finals: [String] = []; let t0 = Date()
 weaver.setContext("")

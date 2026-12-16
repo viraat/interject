@@ -14,9 +14,9 @@ public struct Weaver {
     public enum Output: Equatable { case type(String), release }
 
     public struct Options {
-        public var typingPause = 0.9        // after a letter, how long until speech may continue
-        public var typingPauseAfterSpace = 0.35
-        public var maxHold = 1.2            // a key never waits longer than this
+        public var typingPause = 0.45       // after a letter, how long until speech may continue
+        public var typingPauseAfterSpace = 0.2
+        public var maxHold = 0.6            // a key never waits longer than this
         public var holdBack = 0             // newest words kept back even when they look settled
         public init() {}
     }
@@ -50,8 +50,21 @@ public struct Weaver {
     public init(options: Options = .init()) { self.options = options }
 
     public var isHolding: Bool { !held.isEmpty }
+    public var isTyping: Bool { typing }
     /// True when there are words that could be typed now if the caret is in a text box.
     public var hasSpeech: Bool { !segments.isEmpty || fullStop }
+    /// Words heard so far that have not been typed into the text box yet, for live preview in the HUD.
+    public var pendingText: String {
+        var parts: [String] = []
+        for s in segments {
+            if s.carried > 0, !s.isFinal, s.words.count <= s.carried { continue }
+            let from = Self.resume(after: s.typed, in: s.words, strict: s.carried > 0)
+            if from < s.words.count {
+                parts.append(s.words[from...].map(correct).joined(separator: " "))
+            }
+        }
+        return parts.joined(separator: " ")
+    }
     /// The caret moved, or keys went to the app without passing through here.
     public mutating func loseContext() { closeLesson(); context = nil; speechLast = false; typing = false }
     public mutating func setContext(_ before: String?) { if context == nil { context = before } }
