@@ -1,16 +1,18 @@
 import AppKit
+import Combine
 import InterjectCore
 
 /// One dictation at a time: listens, and types into the app in front as words settle.
-@MainActor final class Dictation {
+@MainActor final class Dictation: ObservableObject {
     enum State { case idle, starting, listening, finishing }
-    private(set) var state = State.idle { didSet { onChange?(); showIndicator() } }
-    /// Something the user should know, shown in the menu and as a warning icon.
-    private(set) var notice: String? { didSet { if notice != oldValue { onChange?(); showIndicator() } } }
+    @Published private(set) var state = State.idle { didSet { onChange?(); showIndicator() } }
+    /// Something the user should know, shown in the popover and as a warning icon.
+    @Published private(set) var notice: String? { didSet { if notice != oldValue { onChange?(); showIndicator() } } }
     let indicator = Indicator()
     var onChange: (() -> Void)?
-    private(set) var last = ""
-    /// While our own menu is open, typed words would go to it.
+    @Published private(set) var last = ""
+    @Published private(set) var audioLevel: Float = 0
+    /// While our own popover or menu is open, typed words would go to it.
     var isMenuOpen = false
     let typist = Typist()
 
@@ -53,6 +55,7 @@ import InterjectCore
         capture.onError = { [weak self] m in self?.notice = m }
         typist.passes = { [weak self] e in self?.isShortcut(e) ?? false }
         typist.onKey = { [weak self] k, t in self?.key(k, t) ?? false }
+        indicator.onStop = { [weak self] in self?.finish() }
     }
 
     func toggle() {
@@ -105,7 +108,12 @@ import InterjectCore
                 s.append(samples)
                 let rms = (samples.reduce(0) { $0 + $1 * $1 } / Float(max(samples.count, 1))).squareRoot()
                 let level = min(1, max(0, (20 * log10(max(rms, 1e-6)) + 55) / 40))   // about -55 to -15 dB
-                DispatchQueue.main.async { MainActor.assumeIsolated { self?.indicator.level(level) } }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.audioLevel = level
+                        self?.indicator.level(level)
+                    }
+                }
             }
             try capture.start()
             let t = Timer(timeInterval: 0.04, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.pump() } }
@@ -225,6 +233,7 @@ import InterjectCore
         for x in weaver.corrections { _ = c.learn(heard: x.heard, kept: x.kept, isOrdinaryWord: isOrdinary) }
         if c != prefs.corrections { prefs.corrections = c }
         weaver = Weaver()
+        audioLevel = 0
         state = .idle
     }
 

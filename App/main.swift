@@ -2,20 +2,221 @@ import AppKit
 import Carbon
 import Combine
 import ServiceManagement
+import SwiftUI
 
-/// The menu bar icon and its menu, which holds every setting.
-@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+/// The menu bar icon, its native SwiftUI popover, and a quick right-click menu.
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let dictation = Dictation(), prefs = Preferences.shared
-    private var hotKey: HotKey?, watching: Set<AnyCancellable> = [], isRecording = false
+    private let popoverState = PopoverState()
+    private let popover = NSPopover()
+    private var hotKey: HotKey?, watching: Set<AnyCancellable> = []
+    private var outsideClickMonitor: Any?
+    private var recordGeneration = 0
 
     func applicationDidFinishLaunching(_: Notification) {
-        let menu = NSMenu(); menu.delegate = self; menu.autoenablesItems = false; item.menu = menu
+        configurePopover()
+        configureStatusItem()
         dictation.onChange = { [weak self] in self?.icon() }
         icon()
 #if DEBUG
-        if CommandLine.arguments.count > 2, CommandLine.arguments[1] == "--indicator" {   // --indicator outdir: pictures of the pill
-            let out = URL(fileURLWithPath: CommandLine.arguments[2])
+        handleDebugSnapshots()
+#endif
+        prefs.$hotKey.sink { [weak self] in self?.register($0) }.store(in: &watching)
+        prefs.$mode.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in
+            guard let self, dictation.state == .idle, prefs.isInstalled(prefs.mode) else { return }
+            Task { do { _ = try await self.dictation.prepare() } catch { NSLog("Could not load the model: %@", "\(error)") } }
+        }.store(in: &watching)
+    }
+
+    private func configureStatusItem() {
+        guard let button = item.button else { return }
+        button.target = self
+        button.action = #selector(statusClicked)
+        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+    }
+
+    private func configurePopover() {
+        popoverState.onToggleDictation = { [weak self] in
+            guard let self else { return }
+            self.closePopover()
+            NSApp.hide(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { self.dictation.toggle() }
+        }
+        popoverState.onStartRecording = { [weak self] in self?.startRecordingShortcut() }
+        popoverState.onCancelRecording = { [weak self] in self?.finishRecordingShortcut(nil) }
+        popoverState.onRequestTrust = { [weak self] in
+            Typist.requestTrust()
+            self?.closePopover()
+        }
+        popoverState.onToggleLogin = { [weak self] in self?.toggleLogin() }
+        popoverState.onQuit = { NSApplication.shared.terminate(nil) }
+
+        let root = MenuPopoverView(dictation: dictation, prefs: prefs, state: popoverState)
+        let host = NSHostingController(rootView: root)
+        host.sizingOptions = .preferredContentSize
+        popover.contentViewController = host
+        popover.behavior = .transient
+        popover.animates = true
+        popover.delegate = self
+    }
+
+    private func register(_ combo: KeyCombo) {
+        hotKey = nil
+        hotKey = HotKey(combo) { [weak self] in MainActor.assumeIsolated { self?.dictation.toggle() } }
+        popoverState.hotKeyConflict = hotKey == nil
+    }
+
+    private func icon() {
+        guard let button = item.button else { return }
+        let image: NSImage?
+        let label: String
+        if let notice = dictation.notice {
+            label = notice
+            image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: label)?
+                .withSymbolConfiguration(.init(paletteColors: [.black, .systemOrange]))
+            image?.isTemplate = false
+        } else {
+            switch dictation.state {
+            case .idle:
+                label = "Interject"
+                image = NSImage(systemSymbolName: "waveform", accessibilityDescription: label)
+                image?.isTemplate = true
+            case .starting:
+                label = "Interject, getting ready"
+                image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: label)
+                image?.isTemplate = true
+            case .listening:
+                label = "Interject, listening"
+                image = NSImage(systemSymbolName: "waveform.circle.fill", accessibilityDescription: label)?
+                    .withSymbolConfiguration(.init(paletteColors: [.white, .systemRed]))
+                image?.isTemplate = false
+            case .finishing:
+                label = "Interject, finishing"
+                image = NSImage(systemSymbolName: "waveform.circle", accessibilityDescription: label)
+                image?.isTemplate = true
+            }
+        }
+        button.title = ""
+        button.image = image
+        button.toolTip = label
+    }
+
+    // MARK: - Popover & Right-Click Quick Menu
+
+    @objc private func statusClicked() {
+        let isRightClick = NSApp.currentEvent?.type == .rightMouseUp
+            || NSApp.currentEvent?.modifierFlags.contains(.control) == true
+        if isRightClick {
+            closePopover()
+            showQuickMenu()
+            return
+        }
+        if popover.isShown { closePopover() } else { openPopover() }
+    }
+
+    private func openPopover() {
+        guard let button = item.button else { return }
+        popoverState.refresh()
+        dictation.isMenuOpen = true
+        NSApp.activate(ignoringOtherApps: true)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+        if outsideClickMonitor == nil {
+            outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                MainActor.assumeIsolated { self?.closePopover() }
+            }
+        }
+    }
+
+    private func closePopover() {
+        if popover.isShown { popover.performClose(nil) }
+    }
+
+    func popoverDidClose(_: Notification) {
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
+        if popoverState.isRecordingShortcut { finishRecordingShortcut(nil) }
+        DispatchQueue.main.async { [self] in dictation.isMenuOpen = false }
+    }
+
+    private func showQuickMenu() {
+        let m = NSMenu()
+        m.autoenablesItems = false
+        let on = dictation.state == .listening
+        let toggle = NSMenuItem(
+            title: on ? "Stop Dictation (\(prefs.hotKey.display))" : "Start Dictation (\(prefs.hotKey.display))",
+            action: #selector(quickToggle), keyEquivalent: ""
+        )
+        toggle.target = self
+        toggle.isEnabled = dictation.state == .idle || dictation.state == .listening
+        m.addItem(toggle)
+
+        let copy = NSMenuItem(title: "Copy Last Dictation", action: dictation.last.isEmpty ? nil : #selector(copyLast), keyEquivalent: "")
+        copy.target = self
+        copy.isEnabled = !dictation.last.isEmpty
+        m.addItem(copy)
+
+        m.addItem(.separator())
+        let quit = NSMenuItem(title: "Quit Interject", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        m.addItem(quit)
+
+        guard let button = item.button else { return }
+        dictation.isMenuOpen = true
+        m.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+        DispatchQueue.main.async { [self] in dictation.isMenuOpen = false }
+    }
+
+    @objc private func quickToggle() { dictation.toggle() }
+    @objc private func copyLast() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(dictation.last, forType: .string)
+    }
+
+    private func toggleLogin() {
+        let app = SMAppService.mainApp
+        do { if app.status == .enabled { try app.unregister() } else { try app.register() } }
+        catch { NSLog("Open at login: %@", "\(error)") }
+        if app.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+        popoverState.refresh()
+    }
+
+    // MARK: - Inline Shortcut Recording
+
+    private func startRecordingShortcut() {
+        guard dictation.state == .idle, dictation.typist.start() else { return }
+        recordGeneration += 1
+        let g = recordGeneration
+        popoverState.isRecordingShortcut = true
+        hotKey = nil   // so the current shortcut can be pressed again
+        dictation.typist.capture = { [weak self] e in
+            if e.keyCode == UInt16(kVK_Escape) { self?.finishRecordingShortcut(nil) }
+            else if let c = KeyCombo(event: e) { self?.finishRecordingShortcut(c) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self, recordGeneration == g, popoverState.isRecordingShortcut else { return }
+            finishRecordingShortcut(nil)
+        }
+    }
+
+    private func finishRecordingShortcut(_ combo: KeyCombo?) {
+        guard popoverState.isRecordingShortcut else { return }
+        popoverState.isRecordingShortcut = false
+        dictation.typist.capture = nil
+        DispatchQueue.main.async { [self] in
+            dictation.typist.stop()
+            if let combo { prefs.hotKey = combo } else { register(prefs.hotKey) }
+            icon()
+        }
+    }
+
+#if DEBUG
+    private func handleDebugSnapshots() {
+        guard CommandLine.arguments.count > 2 else { return }
+        let out = URL(fileURLWithPath: CommandLine.arguments[2])
+        if CommandLine.arguments[1] == "--indicator" {
             let modes: [(String, Indicator.Mode)] = [
                 ("starting", .starting),
                 ("listening", .listening(preview: "", typing: false)),
@@ -26,129 +227,36 @@ import ServiceManagement
             ]
             for (name, mode) in modes {
                 for dark in [false, true] {
-                    dictation.indicator.snapshot(mode, levels: [0.2, 0.7, 1, 0.5, 0.3], dark: dark, to: out.appending(path: "\(name)-\(dark ? "dark" : "light").png"))
+                    dictation.indicator.snapshot(mode, levels: [0.2, 0.5, 0.85, 1.0, 0.8, 0.45, 0.2], dark: dark,
+                                                 to: out.appending(path: "\(name)-\(dark ? "dark" : "light").png"))
                 }
             }
             exit(0)
         }
-#endif
-        prefs.$hotKey.sink { [weak self] in self?.register($0) }.store(in: &watching)
-        prefs.$mode.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in
-            guard let self, dictation.state == .idle, prefs.isInstalled(prefs.mode) else { return }
-            Task { do { _ = try await self.dictation.prepare() } catch { NSLog("Could not load the model: %@", "\(error)") } }
-        }.store(in: &watching)
-    }
-
-    private func register(_ combo: KeyCombo) {
-        hotKey = nil
-        hotKey = HotKey(combo) { [weak self] in MainActor.assumeIsolated { self?.dictation.toggle() } }
-    }
-
-    private func icon() {
-        guard !isRecording else { return }
-        let (name, label) = switch dictation.state {
-        case _ where dictation.notice != nil: ("exclamationmark.triangle", dictation.notice!)
-        case .idle: ("waveform", "Interject")
-        case .starting: ("ellipsis", "Interject, getting ready")
-        case .listening: ("waveform.circle.fill", "Interject, listening")
-        case .finishing: ("waveform.circle", "Interject, finishing")
-        }
-        item.button?.title = ""
-        item.button?.image = NSImage(systemSymbolName: name, accessibilityDescription: label)
-        item.button?.toolTip = label
-    }
-
-    // MARK: Menu
-
-    func menuWillOpen(_: NSMenu) { dictation.isMenuOpen = true }
-    func menuDidClose(_: NSMenu) { DispatchQueue.main.async { [self] in dictation.isMenuOpen = false } }
-
-    func menuNeedsUpdate(_ m: NSMenu) {
-        m.removeAllItems()
-        if let n = dictation.notice { m.addItem(entry(n)); m.addItem(.separator()) }
-        let on = dictation.state == .listening
-        m.addItem(entry(on ? "Stop Dictation (\(prefs.hotKey.display))" : "Start Dictation (\(prefs.hotKey.display))", #selector(toggle)))
-        if hotKey == nil { m.addItem(entry("\(prefs.hotKey.display) is used by another app")) }
-        if !Typist.isTrusted { m.addItem(entry("Allow Interject to Type…", #selector(trust), detail: "Opens Accessibility in System Settings")) }
-        m.addItem(entry("Copy Last Dictation", dictation.last.isEmpty ? nil : #selector(copyLast)))
-
-        m.addItem(.sectionHeader(title: "Model"))
-        for mode in ModelMode.allCases {
-            let there = prefs.isInstalled(mode)
-            m.addItem(entry(mode.title, there && dictation.state == .idle ? #selector(pickModel) : nil, mode.rawValue, on: prefs.mode == mode,
-                            detail: there ? mode.detail : "Not downloaded"))
-        }
-
-        m.addItem(.sectionHeader(title: "Settings"))
-        let idle = dictation.state == .idle
-        let names = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"].map { ($0, Self.name($0)) }.sorted { $0.1 < $1.1 }
-        m.addItem(sub("Language: \(Self.name(prefs.language))", names.map { entry($0.1, idle ? #selector(pickLanguage) : nil, $0.0, on: prefs.language == $0.0) }))
-        m.addItem(entry("Change Shortcut…", Typist.isTrusted && idle ? #selector(record) : nil))
-        m.addItem(entry("Remove Ums and False Starts", idle ? #selector(toggleFillers) : nil, on: prefs.removeFillers))
-        m.addItem(entry("Quicker Words", idle && prefs.mode == .fast ? #selector(toggleQuick) : nil, on: prefs.quickWords,
-                        detail: "About a quarter of a second sooner, a few more mistakes"))
-        m.addItem(entry("Show Listening Window", #selector(toggleIndicator), on: prefs.showIndicator))
-        m.addItem(entry("Play Start and Stop Sounds", #selector(toggleSounds), on: prefs.playSounds))
-        let words = prefs.corrections.entries.sorted { $0.key < $1.key }
-        m.addItem(sub("Learned Words", words.isEmpty
-            ? [entry("None yet", detail: "Backspace over a misheard name and retype it")]
-            : [entry("Choose a word to forget it")] + words.map { entry("\($0.key) → \($0.value)", #selector(forget), $0.key) }))
-        m.addItem(entry("Open at Login", #selector(toggleLogin), on: SMAppService.mainApp.status == .enabled))
-        m.addItem(.separator())
-        let quit = NSMenuItem(title: "Quit Interject", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        m.addItem(quit)
-    }
-
-    private static func name(_ code: String) -> String { Locale.current.localizedString(forLanguageCode: code) ?? code }
-    private func entry(_ title: String, _ action: Selector? = nil, _ value: String? = nil, on: Bool = false, detail: String? = nil) -> NSMenuItem {
-        let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
-        i.target = self; i.isEnabled = action != nil; i.representedObject = value; i.state = on ? .on : .off; i.subtitle = detail
-        return i
-    }
-    private func sub(_ title: String, _ items: [NSMenuItem]) -> NSMenuItem {
-        let i = NSMenuItem(title: title, action: nil, keyEquivalent: ""), m = NSMenu()
-        m.autoenablesItems = false; m.items = items; i.submenu = m
-        return i
-    }
-
-    @objc private func toggle() { dictation.toggle() }
-    @objc private func trust() { Typist.requestTrust() }
-    @objc private func copyLast() { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(dictation.last, forType: .string) }
-    @objc private func pickModel(_ i: NSMenuItem) { if let m = (i.representedObject as? String).flatMap(ModelMode.init) { prefs.mode = m } }
-    @objc private func pickLanguage(_ i: NSMenuItem) { if let l = i.representedObject as? String { prefs.language = l } }
-    @objc private func toggleFillers() { prefs.removeFillers.toggle() }
-    @objc private func toggleQuick() { prefs.quickWords.toggle() }
-    @objc private func toggleIndicator() { prefs.showIndicator.toggle(); dictation.showIndicator() }
-    @objc private func toggleSounds() { prefs.playSounds.toggle() }
-    @objc private func forget(_ i: NSMenuItem) { if let w = i.representedObject as? String { prefs.corrections.entries[w] = nil } }
-    @objc private func toggleLogin() {
-        let app = SMAppService.mainApp
-        do { if app.status == .enabled { try app.unregister() } else { try app.register() } } catch { NSLog("Open at login: %@", "\(error)") }
-        if app.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
-    }
-
-    /// Takes the next key press as the shortcut. The menu bar shows that it is waiting.
-    @objc private func record() {
-        guard dictation.typist.start() else { return }
-        isRecording = true
-        hotKey = nil   // so the current shortcut can be pressed again
-        item.button?.image = nil
-        item.button?.title = "Press a shortcut, or esc"
-        func done(_ combo: KeyCombo?) {
-            guard isRecording else { return }
-            isRecording = false
-            dictation.typist.capture = nil
-            DispatchQueue.main.async { [self] in
-                dictation.typist.stop()
-                if let combo { prefs.hotKey = combo } else { register(prefs.hotKey) }
-                icon()
+        if CommandLine.arguments[1] == "--popover" {
+            for dark in [false, true] {
+                let bg = dark ? Color(white: 0.14) : Color(white: 0.96)
+                let wrapped = MenuPopoverView(dictation: dictation, prefs: prefs, state: popoverState)
+                    .background(bg)
+                    .environment(\.colorScheme, dark ? .dark : .light)
+                let host = NSHostingView(rootView: wrapped)
+                let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 316, height: 500), styleMask: [.borderless], backing: .buffered, defer: false)
+                win.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                win.contentView = host
+                let size = host.fittingSize
+                win.setContentSize(size)
+                host.frame = NSRect(origin: .zero, size: size)
+                host.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date() + 0.15)
+                if let r = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                    host.cacheDisplay(in: host.bounds, to: r)
+                    try? r.representation(using: .png, properties: [:])?.write(to: out.appending(path: "popover-\(dark ? "dark" : "light").png"))
+                }
             }
+            exit(0)
         }
-        dictation.typist.capture = { e in
-            if e.keyCode == UInt16(kVK_Escape) { done(nil) } else if let c = KeyCombo(event: e) { done(c) }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { done(nil) }
     }
+#endif
 }
 
 let app = NSApplication.shared
