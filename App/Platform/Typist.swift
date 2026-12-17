@@ -55,7 +55,13 @@ import InterjectCore
     }
 
     func perform(_ outputs: [Weaver.Output]) {
-        for o in outputs { switch o { case let .type(t): type(t); case .release: release() } }
+        for o in outputs {
+            switch o {
+            case let .type(t): type(t)
+            case let .action(a): trigger(a)
+            case .release: release()
+            }
+        }
     }
 
     // MARK: Events on their way to the app
@@ -131,6 +137,25 @@ import InterjectCore
         e.setIntegerValueField(.eventSourceUserData, value: Self.mark)
         inFlight += 1; lastPost = ProcessInfo.processInfo.systemUptime
         e.post(tap: .cghidEventTap)
+    }
+
+    private func trigger(_ action: VoiceAction) {
+        switch action {
+        case .enter: sendKey(CGKeyCode(kVK_Return), flags: [])
+        case .shiftEnter: sendKey(CGKeyCode(kVK_Return), flags: .maskShift)
+        case .commandEnter: sendKey(CGKeyCode(kVK_Return), flags: .maskCommand)
+        case .tab: sendKey(CGKeyCode(kVK_Tab), flags: [])
+        case .undo: sendKey(CGKeyCode(kVK_ANSI_Z), flags: .maskCommand)
+        case .stopDictation: break   // handled by Dictation
+        }
+    }
+
+    private func sendKey(_ code: CGKeyCode, flags: CGEventFlags) {
+        for down in [true, false] {
+            guard let e = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { continue }
+            e.flags = flags
+            post(e)
+        }
     }
 
     private func type(_ text: String) {

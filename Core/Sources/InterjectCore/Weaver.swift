@@ -10,8 +10,8 @@ public struct Weaver {
         case text(String), backspace, wordBackspace, enter
         case other          // moves the caret or does something else we cannot follow
     }
-    /// In order: text to type, and the point where every held key goes back to the app.
-    public enum Output: Equatable { case type(String), release }
+    /// In order: text to type, voice-command actions, and the point where every held key goes back to the app.
+    public enum Output: Equatable { case type(String), action(VoiceAction), release }
 
     public struct Options {
         public var typingPause = 0.45       // after a letter, how long until speech may continue
@@ -46,6 +46,8 @@ public struct Weaver {
 
     public var correct: (String) -> String = { $0 }
     public var isOrdinaryWord: (String) -> Bool = { _ in false }
+    public var commands: [VoiceCommand] = [] { didSet { matcher = VoiceCommandMatcher(commands) } }
+    private var matcher = VoiceCommandMatcher([])
 
     public init(options: Options = .init()) { self.options = options }
 
@@ -208,13 +210,71 @@ public struct Weaver {
         let s = segments[i]
         if s.carried > 0, !all, s.words.count <= s.carried { return [] }   // too little to compare yet
         let from = Self.resume(after: s.typed, in: s.words, strict: s.carried > 0)
-        let to = all ? s.words.count : min(s.stable, s.words.count - options.holdBack), done = all && s.isFinal
+        let limit = all ? s.words.count : min(s.stable, s.words.count - options.holdBack), done = all && s.isFinal
+        if matcher.isEmpty {
+            return emitPlain(i, from: from, to: limit, done: done)
+        }
+        let keys = s.words.map(VoiceCommand.wordKey)
+        var outputs: [Output] = []
+        var pos = from
+        var afterAction = false
+
+        while pos < limit {
+            // Find the earliest confirmed voice command in pos..<limit.
+            var found: (start: Int, length: Int, action: VoiceAction)?
+            var holdAt: Int?
+            var idx = pos
+            while idx < limit {
+                if let m = matcher.match(in: keys, at: idx) {
+                    if !done, idx + m.length == limit, matcher.isProperPrefix(keys[idx..<limit]) {
+                        holdAt = idx
+                    } else {
+                        found = (idx, m.length, m.action)
+                    }
+                    break
+                }
+                idx += 1
+            }
+
+            if let hit = found {
+                outputs += emitRange(i, from: pos, to: hit.start, done: false, beforeCommand: true, afterAction: afterAction)
+                if hit.action == .enter || hit.action == .commandEnter {
+                    outputs += closeSentence()
+                }
+                outputs.append(.action(hit.action))
+                applyAction(hit.action)
+                pos = hit.start + hit.length
+                segments[i].typed = Array(s.words[..<pos])
+                segments[i].carried = 0
+                segments[i].owesPunctuation = false
+                afterAction = true
+            } else {
+                let cap = holdAt ?? (limit - (done ? 0 : matcher.trailingPrefixLength(in: keys, from: pos, to: limit)))
+                let finishHere = done && cap == limit
+                outputs += emitRange(i, from: pos, to: cap, done: finishHere, beforeCommand: false, afterAction: afterAction)
+                break
+            }
+        }
+        if pos >= limit, done {
+            outputs += emitRange(i, from: pos, to: pos, done: true, beforeCommand: false, afterAction: afterAction)
+        }
+        return outputs
+    }
+
+    private mutating func emitPlain(_ i: Int, from: Int, to: Int, done: Bool) -> [Output] {
+        emitRange(i, from: from, to: to, done: done, beforeCommand: false, afterAction: false)
+    }
+
+    private mutating func emitRange(_ i: Int, from: Int, to: Int, done: Bool, beforeCommand: Bool, afterAction: Bool) -> [Output] {
+        let s = segments[i]
         var out = ""
-        // What followed the last typed word is known once another word or the final text arrives.
-        if s.owesPunctuation, to > from || done {
+        // What followed the last typed word is known once another word, a command, or the final text arrives.
+        if s.owesPunctuation, to > from || done || beforeCommand {
             segments[i].owesPunctuation = false
             if from > 0, Self.key(s.words[from - 1]) == Self.key(s.typed.last ?? "") {
-                out += say(Self.trailing(s.words[from - 1]), ends: done && to <= from, i)
+                var p = Self.trailing(s.words[from - 1])
+                if beforeCommand, to <= from { p = Self.keepSentencePunctuation(p) }
+                if !p.isEmpty { out += say(p, ends: done && to <= from, i) }
             }
         }
         if to > from {
@@ -222,17 +282,41 @@ public struct Weaver {
             if from == 0 {
                 for case let .type(x) in closeSentence() { out += x }
                 if let p = context?.last(where: { $0 != " " }), !".?!\n:\"”。？！".contains(p) { new = lowercasedStart(new) }
+            } else if afterAction, context?.last == "\n", let first = new.first, first.isLowercase {
+                new = first.uppercased() + new.dropFirst()
             }
-            if let p = context?.last, !p.isWhitespace, let f = new.first, !s.typed.isEmpty || !Self.opens(p), !",.?!;:)".contains(f),
+            if let p = context?.last, !p.isWhitespace, let f = new.first, (!s.typed.isEmpty && !afterAction) || !Self.opens(p), !",.?!;:)".contains(f),
                !(Self.noSpaces(p) && Self.noSpaces(f)) { new = " " + new }
             segments[i].typed = Array(s.words[..<to]); segments[i].carried = 0
-            if !done {
+            if beforeCommand {
+                let tail = Self.trailing(new)
+                let kept = Self.keepSentencePunctuation(tail)
+                if kept.count < tail.count {
+                    new.removeLast(tail.count - kept.count)
+                }
+                segments[i].owesPunctuation = false
+            } else if !done {
                 new.removeLast(Self.trailing(new).count)
                 segments[i].owesPunctuation = true
             }
             out += say(new, ends: done, i)
         }
         return out.isEmpty ? [] : [.type(out)]
+    }
+
+    private mutating func applyAction(_ action: VoiceAction) {
+        switch action {
+        case .enter, .shiftEnter, .commandEnter:
+            fullStop = false; closeLesson(); context = "\n"; speechLast = false
+        case .tab, .undo:
+            fullStop = false; loseContext()
+        case .stopDictation:
+            fullStop = false; closeLesson(); speechLast = false
+        }
+    }
+
+    private static func keepSentencePunctuation(_ p: String) -> String {
+        p.filter { ".?!\"”’)".contains($0) }
     }
 
     /// Records spoken text. At the end of a segment, keeps back a closing full stop.

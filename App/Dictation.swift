@@ -98,6 +98,7 @@ import InterjectCore
             weaver = Weaver()
             weaver.correct = { words.apply(to: $0) }
             weaver.isOrdinaryWord = { [weak self] w in MainActor.assumeIsolated { self?.isOrdinary(w) ?? false } }
+            weaver.commands = prefs.voiceCommandsEnabled ? prefs.voiceCommands : []
             placeRead = 0
             let vad = try SileroDetector(url: Bundle.main.url(forResource: "silero-vad", withExtension: "mlmodelc")!)
             let s = LiveSession(live: e, final: e, vad: vad, options: speed()) { [weak self] e in
@@ -150,6 +151,19 @@ import InterjectCore
         pump()
     }
 
+    /// Updates active voice commands live while listening.
+    func refreshCommands() {
+        weaver.commands = prefs.voiceCommandsEnabled ? prefs.voiceCommands : []
+    }
+
+    private func perform(_ outputs: [Weaver.Output]) {
+        guard !outputs.isEmpty else { return }
+        typist.perform(outputs)
+        if outputs.contains(.action(.stopDictation)), state == .listening {
+            finish()
+        }
+    }
+
     /// Types whatever is ready.
     private func pump() {
         guard session != nil else { return }
@@ -166,7 +180,7 @@ import InterjectCore
                 look()
                 guard place.canType else { showIndicator(); return }
             }
-            typist.perform(weaver.advance(to: now))
+            perform(weaver.advance(to: now))
         } else if weaver.isTyping {
             _ = weaver.advance(to: now)   // clears `isTyping` once the pause after typing ends
         }
@@ -203,7 +217,7 @@ import InterjectCore
         let r = weaver.press(k, at: t)
         if k == .other { placeRead = 0; settled = ProcessInfo.processInfo.systemUptime + 0.15 }
         if r.cut { session.cut(at: capture.sampleIndex(at: t)) }
-        if !r.output.isEmpty { DispatchQueue.main.async { [self] in typist.perform(r.output) } }   // once the key is queued
+        if !r.output.isEmpty { DispatchQueue.main.async { [self] in perform(r.output) } }   // once the key is queued
         showIndicator()
         return r.hold
     }
@@ -224,7 +238,7 @@ import InterjectCore
         timer?.invalidate(); timer = nil
         placeRead = 0; look()
         let unsaid = weaver.finish()
-        if place.canType { typist.perform(unsaid); notice = nil }
+        if place.canType { perform(unsaid); notice = nil }
         else if !unsaid.isEmpty { notice = "The last words had no text box. Use Copy Last Dictation." }
         typist.stop()
         session = nil

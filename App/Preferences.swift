@@ -22,6 +22,8 @@ enum ModelMode: String, CaseIterable, Codable {
     @Published var quickWords: Bool { didSet { save(quickWords, "quickWords") } }
     @Published var showIndicator: Bool { didSet { save(showIndicator, "showIndicator") } }
     @Published var corrections: Corrections { didSet { save(corrections, "corrections") } }
+    @Published var voiceCommandsEnabled: Bool { didSet { save(voiceCommandsEnabled, "voiceCommandsEnabled") } }
+    @Published var voiceCommands: [VoiceCommand] { didSet { save(voiceCommands, "voiceCommands") } }
 
     private init() {
         func load<T: Decodable>(_ key: String, _ fallback: T) -> T {
@@ -35,6 +37,8 @@ enum ModelMode: String, CaseIterable, Codable {
         quickWords = load("quickWords", true)
         showIndicator = load("showIndicator", true)
         corrections = load("corrections", Corrections())
+        voiceCommandsEnabled = load("voiceCommandsEnabled", true)
+        voiceCommands = load("voiceCommands", VoiceCommand.defaults)
         if !isInstalled(mode), let other = ModelMode.allCases.first(where: isInstalled) { mode = other }
     }
 

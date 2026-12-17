@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import InterjectCore
 import ServiceManagement
 import SwiftUI
 
@@ -30,7 +31,10 @@ struct MenuPopoverView: View {
     @ObservedObject var state: PopoverState
 
     @State private var copied = false
+    @State private var showCommands = false
     @State private var showWords = false
+    @State private var newPhrase = ""
+    @State private var newAction: VoiceAction = .enter
     @State private var newHeard = ""
     @State private var newKept = ""
 
@@ -42,7 +46,7 @@ struct MenuPopoverView: View {
     private var isIdle: Bool { dictation.state == .idle }
     private var isListening: Bool { dictation.state == .listening }
     private var isBusy: Bool { dictation.state == .starting || dictation.state == .finishing }
-    private var version: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.1" }
+    private var version: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0" }
 
     var body: some View {
         VStack(spacing: 12) {
@@ -56,11 +60,13 @@ struct MenuPopoverView: View {
             }
             modelPicker
             settingsCard
+            voiceCommandsCard
             learnedWordsCard
             footer
         }
         .padding(14)
         .frame(width: 316)
+        .animation(.easeInOut(duration: 0.16), value: showCommands)
         .animation(.easeInOut(duration: 0.16), value: showWords)
         .animation(.easeInOut(duration: 0.16), value: state.isRecordingShortcut)
         .animation(.easeInOut(duration: 0.16), value: dictation.state)
@@ -432,6 +438,177 @@ struct MenuPopoverView: View {
                 .disabled(disabled)
         }
         .opacity(disabled ? 0.55 : 1)
+    }
+
+    // MARK: - Voice Commands
+
+    private var voiceCommandsCard: some View {
+        let activeCount = prefs.voiceCommands.filter(\.enabled).count
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    showCommands.toggle()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "bolt.circle")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 16)
+                        Text("Voice Commands")
+                            .font(.system(size: 12))
+                        if prefs.voiceCommandsEnabled, activeCount > 0 {
+                            Text("\(activeCount)")
+                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Toggle("", isOn: Binding(
+                    get: { prefs.voiceCommandsEnabled },
+                    set: { prefs.voiceCommandsEnabled = $0; dictation.refreshCommands() }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+
+                Button {
+                    showCommands.toggle()
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(showCommands ? 90 : 0))
+                        .frame(width: 14, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+
+            if showCommands {
+                hairline
+                VStack(spacing: 8) {
+                    HStack(spacing: 5) {
+                        TextField("Phrase (e.g. okay send)", text: $newPhrase)
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                            .font(.system(size: 11.5))
+                            .onSubmit(addCommand)
+                        Picker("", selection: $newAction) {
+                            ForEach(VoiceAction.allCases, id: \.self) { act in
+                                Text(act.title).tag(act)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                        .frame(width: 98)
+                        Button(action: addCommand) {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundStyle(canAddCommand ? Color.accentColor : Color.secondary.opacity(0.4))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canAddCommand)
+                    }
+
+                    if prefs.voiceCommands.isEmpty {
+                        HStack {
+                            Text("No voice commands yet.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Restore Defaults") {
+                                prefs.voiceCommands = VoiceCommand.defaults
+                                dictation.refreshCommands()
+                            }
+                            .font(.system(size: 11, weight: .medium))
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Color.accentColor)
+                        }
+                    } else {
+                        ScrollView {
+                            VStack(spacing: 4) {
+                                ForEach(prefs.voiceCommands) { cmd in
+                                    HStack(spacing: 6) {
+                                        Button {
+                                            toggleCommand(cmd.id)
+                                        } label: {
+                                            Image(systemName: cmd.enabled ? "checkmark.circle.fill" : "circle")
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(cmd.enabled && prefs.voiceCommandsEnabled ? Color.accentColor : .secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                        Text("“\(cmd.phrase)”")
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(cmd.enabled && prefs.voiceCommandsEnabled ? .primary : .secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        Spacer(minLength: 4)
+                                        KeycapBadge(text: cmd.action.badge, onAccent: false)
+                                            .help(cmd.action.title)
+                                        Button {
+                                            removeCommand(cmd.id)
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Remove “\(cmd.phrase)”")
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3.5)
+                                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.primary.opacity(0.04)))
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 130)
+                    }
+                }
+                .padding(10)
+            }
+        }
+        .background(cardBackground)
+    }
+
+    private var canAddCommand: Bool { !VoiceCommand.tokenize(newPhrase).isEmpty }
+
+    private func addCommand() {
+        let trimmed = newPhrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokens = VoiceCommand.tokenize(trimmed)
+        guard !tokens.isEmpty else { return }
+        // Replace any existing rule with the same normalized phrase so duplicates don't pile up.
+        var list = prefs.voiceCommands
+        if let idx = list.firstIndex(where: { $0.tokens == tokens }) {
+            list[idx].phrase = trimmed
+            list[idx].action = newAction
+            list[idx].enabled = true
+        } else {
+            list.append(VoiceCommand(phrase: trimmed, action: newAction))
+        }
+        prefs.voiceCommands = list
+        dictation.refreshCommands()
+        newPhrase = ""
+    }
+
+    private func toggleCommand(_ id: UUID) {
+        guard let idx = prefs.voiceCommands.firstIndex(where: { $0.id == id }) else { return }
+        prefs.voiceCommands[idx].enabled.toggle()
+        dictation.refreshCommands()
+    }
+
+    private func removeCommand(_ id: UUID) {
+        prefs.voiceCommands.removeAll { $0.id == id }
+        dictation.refreshCommands()
     }
 
     // MARK: - Learned Words

@@ -13,13 +13,20 @@ private struct Seeded: RandomNumberGenerator {
 
 /// An app with a text box: gets what the weaver types, and the user's keys once they are let through.
 private struct Desk {
-    var w = Weaver(), box = "", waiting: [String] = [], now = 0.0, cuts = 0
-    init(_ context: String? = "") {
+    var w = Weaver(), box = "", actions: [VoiceAction] = [], waiting: [String] = [], now = 0.0, cuts = 0
+    init(_ context: String? = "", commands: [VoiceCommand] = []) {
         w.isOrdinaryWord = { ["Yesterday", "The", "And", "To", "About", "We", "For", "Who"].contains($0) }
+        w.commands = commands
         box = context ?? ""; w.setContext(context)
     }
     mutating func apply(_ o: [Weaver.Output]) {
-        for x in o { switch x { case let .type(t): box += t; case .release: waiting.forEach { put($0) }; waiting = [] } }
+        for x in o {
+            switch x {
+            case let .type(t): box += t
+            case let .action(a): actions.append(a); if a == .enter || a == .shiftEnter { box += "\n" }
+            case .release: waiting.forEach { put($0) }; waiting = []
+            }
+        }
     }
     mutating func put(_ k: String) { if k == "<" { _ = box.popLast() } else { box += k } }
     mutating func tick(_ dt: Double = 0) { now += dt; apply(w.advance(to: now)) }
@@ -178,6 +185,93 @@ final class CorrectionsTests: XCTestCase {
         _ = c.learn(heard: "and when arrived", kept: "and Nguyen arrived", isOrdinaryWord: common)
         XCTAssertNil(c.entries["when"])
         XCTAssertEqual(c.apply(to: "Ask Aneke, or Aneke's team."), "Ask Anneke, or Anneke's team.")
+    }
+}
+
+final class VoiceCommandsTests: XCTestCase {
+    func testOkaySendHoldsPrefixAndTriggersEnterWithoutLeakingWords() {
+        var d = Desk(commands: VoiceCommand.defaults)
+        d.begin(0)
+        d.say(0, "My name is Virat okay", 5)
+        XCTAssertEqual(d.box, "My name is Virat", "trigger prefix 'okay' must be held back")
+        XCTAssertEqual(d.actions, [])
+        d.say(0, "My name is Virat okay send", 6)
+        XCTAssertEqual(d.box, "My name is Virat\n")
+        XCTAssertEqual(d.actions, [.enter])
+        // Final pass arriving later must not duplicate the action or type the trigger phrase.
+        d.end(0, "My name is Virat, OK, send.")
+        d.finish()
+        XCTAssertEqual(d.box, "My name is Virat\n")
+        XCTAssertEqual(d.actions, [.enter])
+        XCTAssertEqual(d.w.spoken, "My name is Virat")
+    }
+
+    func testTriggerPrefixTypesNormallyWhenNotCompleted() {
+        var d = Desk(commands: VoiceCommand.defaults)
+        d.begin(0)
+        d.say(0, "Sounds good, okay", 3)
+        XCTAssertEqual(d.box, "Sounds good")
+        d.say(0, "Sounds good, okay let's go", 5)
+        XCTAssertEqual(d.box, "Sounds good, okay let's go")
+        XCTAssertEqual(d.actions, [])
+
+        // Ending a segment on just "okay" still emits it.
+        var d2 = Desk(commands: VoiceCommand.defaults)
+        d2.begin(0); d2.say(0, "Sounds good, okay", 3); d2.end(0, "Sounds good, okay."); d2.finish()
+        XCTAssertEqual(d2.box, "Sounds good, okay.")
+        XCTAssertEqual(d2.actions, [])
+    }
+
+    func testPunctuationAndFullStopBeforeOkaySend() {
+        // Comma before "OK, send" is dropped; question mark is kept.
+        var d = Desk(commands: VoiceCommand.defaults)
+        d.begin(0); d.end(0, "I'm on my way, OK, send."); d.finish()
+        XCTAssertEqual(d.box, "I'm on my way\n")
+        XCTAssertEqual(d.actions, [.enter])
+
+        var d2 = Desk(commands: VoiceCommand.defaults)
+        d2.begin(0); d2.end(0, "Are you free? Okay send."); d2.finish()
+        XCTAssertEqual(d2.box, "Are you free?\n")
+        XCTAssertEqual(d2.actions, [.enter])
+
+        // Held-back full stop from a previous segment flushes before Return.
+        var d3 = Desk(commands: VoiceCommand.defaults)
+        d3.begin(0); d3.end(0, "On my way.")
+        d3.begin(1); d3.end(1, "Okay send."); d3.finish()
+        XCTAssertEqual(d3.box, "On my way.\n")
+        XCTAssertEqual(d3.actions, [.enter])
+    }
+
+    func testSpeechContinuingAfterCommandStartsNewSentence() {
+        var d = Desk(commands: VoiceCommand.defaults)
+        d.begin(0); d.end(0, "Hello okay send next message."); d.finish()
+        XCTAssertEqual(d.box, "Hello\nNext message.")
+        XCTAssertEqual(d.actions, [.enter])
+    }
+
+    func testLongestMatchingCommandWins() {
+        let cmds = [
+            VoiceCommand(phrase: "okay send", action: .enter),
+            VoiceCommand(phrase: "okay send now", action: .commandEnter),
+        ]
+        var d = Desk(commands: cmds)
+        d.begin(0)
+        d.say(0, "Hello okay send", 3)
+        XCTAssertEqual(d.box, "Hello", "shorter command waits while it could extend to a longer one")
+        XCTAssertEqual(d.actions, [])
+        d.say(0, "Hello okay send now", 4)
+        XCTAssertEqual(d.actions, [.commandEnter])
+
+        var d2 = Desk(commands: cmds)
+        d2.begin(0); d2.say(0, "Hello okay send", 3); d2.end(0, "Hello okay send."); d2.finish()
+        XCTAssertEqual(d2.actions, [.enter])
+    }
+
+    func testStopDictationCommand() {
+        var d = Desk(commands: VoiceCommand.defaults)
+        d.begin(0); d.end(0, "See you soon, okay stop."); d.finish()
+        XCTAssertEqual(d.box, "See you soon")
+        XCTAssertEqual(d.actions, [.stopDictation])
     }
 }
 
