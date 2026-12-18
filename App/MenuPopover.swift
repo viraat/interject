@@ -15,6 +15,7 @@ import SwiftUI
     var onStartRecording: () -> Void = {}
     var onCancelRecording: () -> Void = {}
     var onRequestTrust: () -> Void = {}
+    var onOpenWords: () -> Void = {}
     var onToggleLogin: () -> Void = {}
     var onQuit: () -> Void = {}
 
@@ -46,7 +47,7 @@ struct MenuPopoverView: View {
     private var isIdle: Bool { dictation.state == .idle }
     private var isListening: Bool { dictation.state == .listening }
     private var isBusy: Bool { dictation.state == .starting || dictation.state == .finishing }
-    private var version: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0" }
+    private var version: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.0" }
 
     var body: some View {
         VStack(spacing: 12) {
@@ -57,6 +58,9 @@ struct MenuPopoverView: View {
             }
             if !dictation.last.isEmpty {
                 lastDictationCard
+            }
+            if !dictation.recentlyLearned.isEmpty {
+                recentlyLearnedPill
             }
             modelPicker
             settingsCard
@@ -236,6 +240,19 @@ struct MenuPopoverView: View {
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
+                Button(action: state.onOpenWords) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "wand.and.stars")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("Fix word")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Capsule().fill(Color.primary.opacity(0.07)))
+                }
+                .buttonStyle(.plain)
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(dictation.last, forType: .string)
@@ -264,6 +281,37 @@ struct MenuPopoverView: View {
         }
         .padding(10)
         .background(cardBackground)
+    }
+
+    private var recentlyLearnedPill: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(dictation.recentlyLearned) { item in
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.green)
+                    Text("Learned \(item.heard) → \(item.kept)")
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Button("Undo") { dictation.undoLearned(item) }
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.orange)
+                    Button { dictation.dismissLearned(item) } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.green.opacity(0.1)))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.green.opacity(0.25), lineWidth: 0.75))
     }
 
     // MARK: - Model Picker
@@ -371,10 +419,37 @@ struct MenuPopoverView: View {
             )
             hairline
             toggleRow(
+                icon: "bubble.left",
+                title: "Informal mode",
+                subtitle: "Less caps & punctuation; keeps ? & .",
+                isOn: Binding(
+                    get: { prefs.informalMode },
+                    set: { prefs.informalMode = $0; dictation.refreshStyle() }
+                ),
+                disabled: false
+            )
+            hairline
+            settingRow(icon: "quote.opening", title: "Punctuation") {
+                HStack(spacing: 5) {
+                    styleChip(title: "Periods .", isOn: prefs.autoPeriods, disabled: false) {
+                        prefs.autoPeriods.toggle()
+                        dictation.refreshStyle()
+                    }
+                    styleChip(title: "Ellipses …", isOn: prefs.allowEllipses && !prefs.informalMode, disabled: prefs.informalMode) {
+                        prefs.allowEllipses.toggle()
+                        dictation.refreshStyle()
+                    }
+                }
+            }
+            hairline
+            toggleRow(
                 icon: "wand.and.stars",
-                title: "Remove ums & false starts",
-                isOn: $prefs.removeFillers,
-                disabled: !isIdle
+                title: "Remove ums & ahs",
+                isOn: Binding(
+                    get: { prefs.removeFillers },
+                    set: { prefs.removeFillers = $0; dictation.refreshStyle() }
+                ),
+                disabled: false
             )
             hairline
             toggleRow(
@@ -438,6 +513,27 @@ struct MenuPopoverView: View {
                 .disabled(disabled)
         }
         .opacity(disabled ? 0.55 : 1)
+    }
+
+    private func styleChip(title: String, isOn: Bool, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(isOn ? Color.accentColor : .secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    Capsule()
+                        .fill(isOn ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06))
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(isOn ? Color.accentColor.opacity(0.4) : Color.primary.opacity(0.1), lineWidth: 0.75)
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.45 : 1)
     }
 
     // MARK: - Voice Commands
@@ -616,35 +712,50 @@ struct MenuPopoverView: View {
     private var learnedWordsCard: some View {
         let words = prefs.corrections.entries.sorted { $0.key < $1.key }
         return VStack(spacing: 0) {
-            Button {
-                showWords.toggle()
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "text.badge.checkmark")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 16)
-                    Text("Learned Words")
-                        .font(.system(size: 12))
-                    Spacer()
-                    if !words.isEmpty {
-                        Text("\(words.count)")
-                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+            HStack(spacing: 8) {
+                Button {
+                    showWords.toggle()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "text.badge.checkmark")
+                            .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(Capsule().fill(Color.primary.opacity(0.08)))
+                            .frame(width: 16)
+                        Text("Learned Words")
+                            .font(.system(size: 12))
+                        if !words.isEmpty {
+                            Text("\(words.count)")
+                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        }
+                        Spacer(minLength: 4)
                     }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button("Manage…", action: state.onOpenWords)
+                    .font(.system(size: 11, weight: .medium))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.accentColor)
+
+                Button {
+                    showWords.toggle()
+                } label: {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.tertiary)
                         .rotationEffect(.degrees(showWords ? 90 : 0))
+                        .frame(width: 14, height: 18)
+                        .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
 
             if showWords {
                 hairline
@@ -692,6 +803,7 @@ struct MenuPopoverView: View {
                                         Spacer()
                                         Button {
                                             prefs.corrections.entries[entry.key] = nil
+                                            dictation.refreshCorrections()
                                         } label: {
                                             Image(systemName: "xmark.circle.fill")
                                                 .font(.system(size: 12))
@@ -716,16 +828,16 @@ struct MenuPopoverView: View {
     }
 
     private var canAddWord: Bool {
-        !newHeard.trimmingCharacters(in: .whitespaces).isEmpty &&
+        !Corrections.normalizeKey(newHeard).isEmpty &&
         !newKept.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
     private func addWord() {
-        let heard = newHeard.trimmingCharacters(in: .whitespaces).lowercased()
+        let heard = Corrections.normalizeKey(newHeard)
         let kept = newKept.trimmingCharacters(in: .whitespaces)
         guard !heard.isEmpty, !kept.isEmpty else { return }
-        prefs.corrections.entries[heard] = kept
-        prefs.corrections.entries[kept.lowercased()] = nil
+        prefs.corrections.set(heard, to: kept)
+        dictation.refreshCorrections()
         newHeard = ""
         newKept = ""
     }

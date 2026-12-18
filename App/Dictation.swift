@@ -4,6 +4,12 @@ import InterjectCore
 
 /// One dictation at a time: listens, and types into the app in front as words settle.
 @MainActor final class Dictation: ObservableObject {
+    struct LearnedItem: Identifiable, Equatable {
+        let id = UUID()
+        let heard: String
+        let kept: String
+    }
+
     enum State { case idle, starting, listening, finishing }
     @Published private(set) var state = State.idle { didSet { onChange?(); showIndicator() } }
     /// Something the user should know, shown in the popover and as a warning icon.
@@ -12,6 +18,8 @@ import InterjectCore
     var onChange: (() -> Void)?
     @Published private(set) var last = ""
     @Published private(set) var audioLevel: Float = 0
+    /// Replacements automatically learned from backspace edits in the most recent dictation.
+    @Published private(set) var recentlyLearned: [LearnedItem] = []
     /// While our own popover or menu is open, typed words would go to it.
     var isMenuOpen = false
     let typist = Typist()
@@ -94,9 +102,9 @@ import InterjectCore
             let e = try await prepare()
             e.language = prefs.language; e.clean = prefs.removeFillers
             guard typist.start() else { throw Problem("macOS did not let Interject type. Turn it off and on under Accessibility.") }
-            let words = prefs.corrections
             weaver = Weaver()
-            weaver.correct = { words.apply(to: $0) }
+            weaver.wordCorrections = prefs.corrections
+            weaver.style = prefs.textStyle
             weaver.isOrdinaryWord = { [weak self] w in MainActor.assumeIsolated { self?.isOrdinary(w) ?? false } }
             weaver.commands = prefs.voiceCommandsEnabled ? prefs.voiceCommands : []
             placeRead = 0
@@ -155,6 +163,33 @@ import InterjectCore
     func refreshCommands() {
         weaver.commands = prefs.voiceCommandsEnabled ? prefs.voiceCommands : []
     }
+
+    /// Updates active spelling replacements live while listening.
+    func refreshCorrections() {
+        weaver.wordCorrections = prefs.corrections
+    }
+
+    /// Updates punctuation, informal mode, and filler filtering live while listening.
+    func refreshStyle() {
+        weaver.style = prefs.textStyle
+    }
+
+    func dismissLearned(_ item: LearnedItem) {
+        recentlyLearned.removeAll { $0.id == item.id }
+    }
+
+    func undoLearned(_ item: LearnedItem) {
+        prefs.corrections.entries[Corrections.normalizeKey(item.heard)] = nil
+        refreshCorrections()
+        dismissLearned(item)
+    }
+
+#if DEBUG
+    func seedPreview(last: String, learned: [LearnedItem]) {
+        self.last = last
+        self.recentlyLearned = learned
+    }
+#endif
 
     private func perform(_ outputs: [Weaver.Output]) {
         guard !outputs.isEmpty else { return }
@@ -244,8 +279,14 @@ import InterjectCore
         session = nil
         if !weaver.spoken.isEmpty { last = weaver.spoken }
         var c = prefs.corrections
-        for x in weaver.corrections { _ = c.learn(heard: x.heard, kept: x.kept, isOrdinaryWord: isOrdinary) }
+        var learnedNow: [LearnedItem] = []
+        for x in weaver.corrections {
+            for (h, k) in c.learn(heard: x.heard, kept: x.kept, isOrdinaryWord: isOrdinary) {
+                learnedNow.append(LearnedItem(heard: h.lowercased(), kept: k))
+            }
+        }
         if c != prefs.corrections { prefs.corrections = c }
+        if !learnedNow.isEmpty { recentlyLearned = learnedNow }
         weaver = Weaver()
         audioLevel = 0
         state = .idle

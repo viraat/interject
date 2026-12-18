@@ -18,6 +18,9 @@ enum ModelMode: String, CaseIterable, Codable {
     @Published var mode: ModelMode { didSet { save(mode, "mode") } }
     @Published var language: String { didSet { save(language, "language") } }
     @Published var removeFillers: Bool { didSet { save(removeFillers, "removeFillers") } }
+    @Published var informalMode: Bool { didSet { save(informalMode, "informalMode") } }
+    @Published var autoPeriods: Bool { didSet { save(autoPeriods, "autoPeriods") } }
+    @Published var allowEllipses: Bool { didSet { save(allowEllipses, "allowEllipses") } }
     @Published var playSounds: Bool { didSet { save(playSounds, "playSounds") } }
     @Published var quickWords: Bool { didSet { save(quickWords, "quickWords") } }
     @Published var showIndicator: Bool { didSet { save(showIndicator, "showIndicator") } }
@@ -33,6 +36,9 @@ enum ModelMode: String, CaseIterable, Codable {
         mode = load("mode", .fast)
         language = load("language", "en")
         removeFillers = load("removeFillers", true)
+        informalMode = load("informalMode", false)
+        autoPeriods = load("autoPeriods", true)
+        allowEllipses = load("allowEllipses", false)
         playSounds = load("playSounds", true)
         quickWords = load("quickWords", true)
         showIndicator = load("showIndicator", true)
@@ -40,6 +46,15 @@ enum ModelMode: String, CaseIterable, Codable {
         voiceCommandsEnabled = load("voiceCommandsEnabled", true)
         voiceCommands = load("voiceCommands", VoiceCommand.defaults)
         if !isInstalled(mode), let other = ModelMode.allCases.first(where: isInstalled) { mode = other }
+    }
+
+    var textStyle: TextStyle {
+        TextStyle(
+            allowPeriods: autoPeriods,
+            allowEllipses: allowEllipses,
+            informal: informalMode,
+            stripFillers: removeFillers
+        )
     }
 
     private func save(_ v: some Encodable, _ key: String) { store.set(try? JSONEncoder().encode(v), forKey: key) }

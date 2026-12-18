@@ -26,6 +26,8 @@ public struct Weaver {
         var words: [String] = [], stable = 0, isFinal = false, joinsNext = false
         var typed: [String] = []            // raw words already typed
         var owesPunctuation = false         // the last typed word went out without what followed it
+        var emittedAny = false              // at least one non-filler word has been typed from this segment
+        var droppedLeadingFiller = false    // an earlier pass stripped a leading filler before any word was emitted
         var typedBefore: [String]?          // what had been typed when the final text arrived
         var carried = 0                     // how many of `typed` came from the segment before, which was split early
     }
@@ -45,9 +47,16 @@ public struct Weaver {
     private var lessons: [(heard: String, kept: String)] = []
 
     public var correct: (String) -> String = { $0 }
+    public var wordCorrections = Corrections()
+    public var style = TextStyle()
     public var isOrdinaryWord: (String) -> Bool = { _ in false }
     public var commands: [VoiceCommand] = [] { didSet { matcher = VoiceCommandMatcher(commands) } }
     private var matcher = VoiceCommandMatcher([])
+
+    private func applyCorrections(_ text: String) -> String {
+        let first = wordCorrections.entries.isEmpty ? text : wordCorrections.apply(to: text)
+        return correct(first)
+    }
 
     public init(options: Options = .init()) { self.options = options }
 
@@ -62,7 +71,10 @@ public struct Weaver {
             if s.carried > 0, !s.isFinal, s.words.count <= s.carried { continue }
             let from = Self.resume(after: s.typed, in: s.words, strict: s.carried > 0)
             if from < s.words.count {
-                parts.append(s.words[from...].map(correct).joined(separator: " "))
+                let cleaned = style.transform(Array(s.words[from...]), isSegmentStart: !s.emittedAny, isOrdinaryWord: isOrdinaryWord).words
+                if !cleaned.isEmpty {
+                    parts.append(applyCorrections(cleaned.joined(separator: " ")))
+                }
             }
         }
         return parts.joined(separator: " ")
@@ -186,6 +198,7 @@ public struct Weaver {
     private mutating func closeSentence() -> [Output] {
         guard fullStop else { return [] }
         fullStop = false
+        guard style.allowPeriods else { return [] }
         add("."); spoken += "."; heard += "."
         return [.type(".")]
     }
@@ -212,7 +225,9 @@ public struct Weaver {
         let from = Self.resume(after: s.typed, in: s.words, strict: s.carried > 0)
         let limit = all ? s.words.count : min(s.stable, s.words.count - options.holdBack), done = all && s.isFinal
         if matcher.isEmpty {
-            return emitPlain(i, from: from, to: limit, done: done)
+            let hold = done ? 0 : wordCorrections.trailingPrefixLength(in: s.words, from: from, to: limit)
+            let emitTo = limit - hold
+            return emitPlain(i, from: from, to: emitTo, done: done && hold == 0)
         }
         let keys = s.words.map(VoiceCommand.wordKey)
         var outputs: [Output] = []
@@ -249,7 +264,9 @@ public struct Weaver {
                 segments[i].owesPunctuation = false
                 afterAction = true
             } else {
-                let cap = holdAt ?? (limit - (done ? 0 : matcher.trailingPrefixLength(in: keys, from: pos, to: limit)))
+                let cmdHold = done ? 0 : matcher.trailingPrefixLength(in: keys, from: pos, to: limit)
+                let corrHold = done ? 0 : wordCorrections.trailingPrefixLength(in: s.words, from: pos, to: limit)
+                let cap = holdAt ?? (limit - max(cmdHold, corrHold))
                 let finishHere = done && cap == limit
                 outputs += emitRange(i, from: pos, to: cap, done: finishHere, beforeCommand: false, afterAction: afterAction)
                 break
@@ -268,38 +285,62 @@ public struct Weaver {
     private mutating func emitRange(_ i: Int, from: Int, to: Int, done: Bool, beforeCommand: Bool, afterAction: Bool) -> [Output] {
         let s = segments[i]
         var out = ""
+        let rawSlice = to > from ? Array(s.words[from..<to]) : []
+        let styled = style.transform(rawSlice, isSegmentStart: !s.emittedAny, isOrdinaryWord: isOrdinaryWord)
+        let skippedLeadingFillerNow = styled.droppedLeadingFiller || (to > from && styled.words.isEmpty)
+
         // What followed the last typed word is known once another word, a command, or the final text arrives.
         if s.owesPunctuation, to > from || done || beforeCommand {
             segments[i].owesPunctuation = false
-            if from > 0, Self.key(s.words[from - 1]) == Self.key(s.typed.last ?? "") {
-                var p = Self.trailing(s.words[from - 1])
-                if beforeCommand, to <= from { p = Self.keepSentencePunctuation(p) }
+            if from > 0, Self.key(s.words[from - 1]) == Self.key(s.typed.last ?? ""),
+               !(style.stripFillers && TextStyle.isFiller(s.words[from - 1])) {
+                let prevCore = Corrections.parts(s.words[from - 1]).1
+                var p = style.cleanTrailingPunctuation(Self.trailing(s.words[from - 1]), beforeWordEndedWithInternalDot: prevCore.contains("."))
+                if (beforeCommand && to <= from) || skippedLeadingFillerNow {
+                    p = Self.keepSentencePunctuation(p)
+                }
                 if !p.isEmpty { out += say(p, ends: done && to <= from, i) }
             }
         }
         if to > from {
-            var new = s.words[from..<to].map(correct).joined(separator: " ")
-            if from == 0 {
-                for case let .type(x) in closeSentence() { out += x }
-                if let p = context?.last(where: { $0 != " " }), !".?!\n:\"”。？！".contains(p) { new = lowercasedStart(new) }
-            } else if afterAction, context?.last == "\n", let first = new.first, first.isLowercase {
-                new = first.uppercased() + new.dropFirst()
-            }
-            if let p = context?.last, !p.isWhitespace, let f = new.first, (!s.typed.isEmpty && !afterAction) || !Self.opens(p), !",.?!;:)".contains(f),
-               !(Self.noSpaces(p) && Self.noSpaces(f)) { new = " " + new }
             segments[i].typed = Array(s.words[..<to]); segments[i].carried = 0
-            if beforeCommand {
-                let tail = Self.trailing(new)
-                let kept = Self.keepSentencePunctuation(tail)
-                if kept.count < tail.count {
-                    new.removeLast(tail.count - kept.count)
+            if styled.words.isEmpty {
+                if !s.emittedAny, styled.droppedLeadingFiller { segments[i].droppedLeadingFiller = true }
+            } else {
+                var new = applyCorrections(styled.words.joined(separator: " "))
+                let isFirstEmit = !s.emittedAny
+                if isFirstEmit {
+                    for case let .type(x) in closeSentence() { out += x }
+                    if !style.informal {
+                        if let p = context?.last(where: { $0 != " " }), !".?!\n:\"”。？！".contains(p) {
+                            new = lowercasedStart(new)
+                        } else if (s.droppedLeadingFiller || styled.droppedLeadingFiller), let first = new.first, first.isLowercase {
+                            new = first.uppercased() + new.dropFirst()
+                        }
+                    }
+                } else if !style.informal, afterAction, context?.last == "\n", let first = new.first, first.isLowercase {
+                    new = first.uppercased() + new.dropFirst()
                 }
-                segments[i].owesPunctuation = false
-            } else if !done {
-                new.removeLast(Self.trailing(new).count)
-                segments[i].owesPunctuation = true
+                if let p = context?.last, !p.isWhitespace, let f = new.first, (!isFirstEmit && !afterAction) || !Self.opens(p), !",.?!;:)".contains(f),
+                   !(Self.noSpaces(p) && Self.noSpaces(f)) { new = " " + new }
+                segments[i].emittedAny = true
+                segments[i].droppedLeadingFiller = false
+                if beforeCommand {
+                    let tail = Self.trailing(new)
+                    let kept = Self.keepSentencePunctuation(tail)
+                    if kept.count < tail.count {
+                        new.removeLast(tail.count - kept.count)
+                    }
+                    segments[i].owesPunctuation = false
+                } else if !done {
+                    let endedWithFiller = style.stripFillers && (rawSlice.last.map { TextStyle.isFiller($0) } ?? false)
+                    if !endedWithFiller {
+                        new.removeLast(Self.trailing(new).count)
+                        segments[i].owesPunctuation = true
+                    }
+                }
+                out += say(new, ends: done, i)
             }
-            out += say(new, ends: done, i)
         }
         return out.isEmpty ? [] : [.type(out)]
     }
@@ -322,7 +363,7 @@ public struct Weaver {
     /// Records spoken text. At the end of a segment, keeps back a closing full stop.
     private mutating func say(_ text: String, ends: Bool, _ i: Int) -> String {
         var t = text
-        if ends, Self.trailing(t) == "." { t.removeLast(); fullStop = !segments[i].joinsNext }
+        if ends, Self.trailing(t) == "." { t.removeLast(); fullStop = style.allowPeriods && !segments[i].joinsNext }
         guard let f = t.first else { return "" }
         let gap = f.isWhitespace || ",.?!;:…—".contains(f) ? "" : " "
         spoken += (spoken.isEmpty ? "" : gap) + t

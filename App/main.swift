@@ -8,6 +8,7 @@ import SwiftUI
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let dictation = Dictation(), prefs = Preferences.shared
+    private lazy var wordsWindow = WordsWindowController(dictation: dictation, prefs: prefs)
     private let popoverState = PopoverState()
     private let popover = NSPopover()
     private var hotKey: HotKey?, watching: Set<AnyCancellable> = []
@@ -48,6 +49,10 @@ import SwiftUI
         popoverState.onRequestTrust = { [weak self] in
             Typist.requestTrust()
             self?.closePopover()
+        }
+        popoverState.onOpenWords = { [weak self] in
+            self?.closePopover()
+            self?.wordsWindow.show()
         }
         popoverState.onToggleLogin = { [weak self] in self?.toggleLogin() }
         popoverState.onQuit = { NSApplication.shared.terminate(nil) }
@@ -253,6 +258,38 @@ import SwiftUI
                     try? r.representation(using: .png, properties: [:])?.write(to: out.appending(path: "popover-\(dark ? "dark" : "light").png"))
                 }
             }
+            exit(0)
+        }
+        if CommandLine.arguments[1] == "--words" {
+            let saved = prefs.corrections
+            let demoDictation = Dictation()
+            demoDictation.seedPreview(
+                last: "Hi my name is Virut and I work on anti gravity with Aneke.",
+                learned: [Dictation.LearnedItem(heard: "aneke", kept: "Anneke")]
+            )
+            prefs.corrections.set("virut", to: "Virat")
+            prefs.corrections.set("for it", to: "Virat")
+            prefs.corrections.set("anti gravity", to: "Antigravity")
+            prefs.corrections.set("aneke", to: "Anneke")
+            for dark in [false, true] {
+                let bg = dark ? Color(white: 0.14) : Color(white: 0.96)
+                let wrapped = WordsManagerView(dictation: demoDictation, prefs: prefs)
+                    .frame(width: 490, height: 540)
+                    .background(bg)
+                    .environment(\.colorScheme, dark ? .dark : .light)
+                let host = NSHostingView(rootView: wrapped)
+                let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 490, height: 540), styleMask: [.borderless], backing: .buffered, defer: false)
+                win.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                win.contentView = host
+                host.frame = NSRect(x: 0, y: 0, width: 490, height: 540)
+                host.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date() + 0.15)
+                if let r = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                    host.cacheDisplay(in: host.bounds, to: r)
+                    try? r.representation(using: .png, properties: [:])?.write(to: out.appending(path: "words-\(dark ? "dark" : "light").png"))
+                }
+            }
+            prefs.corrections = saved
             exit(0)
         }
     }

@@ -15,8 +15,8 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: Interject
-        CFBundleShortVersionString: "0.4.0"
-        CFBundleVersion: "5"
+        CFBundleShortVersionString: "0.5.0"
+        CFBundleVersion: "6"
         LSUIElement: true
         LSMinimumSystemVersion: "26.0"
         NSMicrophoneUsageDescription: Interject turns your speech into text on this Mac. Audio is never saved or sent anywhere.

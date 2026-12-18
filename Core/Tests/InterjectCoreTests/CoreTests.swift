@@ -186,6 +186,39 @@ final class CorrectionsTests: XCTestCase {
         XCTAssertNil(c.entries["when"])
         XCTAssertEqual(c.apply(to: "Ask Aneke, or Aneke's team."), "Ask Anneke, or Anneke's team.")
     }
+
+    func testMultiWordReplacementsAndPossessives() {
+        var c = Corrections()
+        c.set("anti gravity", to: "Antigravity")
+        c.set("for it", to: "Virat")
+        XCTAssertEqual(
+            c.apply(to: "I work on anti gravity, and anti gravity's team knows for it."),
+            "I work on Antigravity, and Antigravity's team knows Virat."
+        )
+        // Does not match across a sentence boundary.
+        XCTAssertEqual(c.apply(to: "We are anti. Gravity works."), "We are anti. Gravity works.")
+    }
+
+    func testWeaverHoldsBackMultiWordCorrectionPrefix() {
+        var d = Desk()
+        d.w.wordCorrections.set("anti gravity", to: "Antigravity")
+        d.begin(0)
+        d.say(0, "Working on anti", 3)
+        XCTAssertEqual(d.box, "Working on", "prefix of multi-word correction should wait")
+        d.say(0, "Working on anti gravity", 4)
+        XCTAssertEqual(d.box, "Working on Antigravity")
+        d.end(0, "Working on anti gravity.")
+        d.finish()
+        XCTAssertEqual(d.box, "Working on Antigravity.")
+
+        var d2 = Desk()
+        d2.w.wordCorrections.set("anti gravity", to: "Antigravity")
+        d2.begin(0)
+        d2.say(0, "Working on anti", 3)
+        XCTAssertEqual(d2.box, "Working on")
+        d2.say(0, "Working on anti matter", 4)
+        XCTAssertEqual(d2.box, "Working on anti matter")
+    }
 }
 
 final class VoiceCommandsTests: XCTestCase {
@@ -272,6 +305,62 @@ final class VoiceCommandsTests: XCTestCase {
         d.begin(0); d.end(0, "See you soon, okay stop."); d.finish()
         XCTAssertEqual(d.box, "See you soon")
         XCTAssertEqual(d.actions, [.stopDictation])
+    }
+}
+
+final class TextStyleTests: XCTestCase {
+    func testDisablePeriodsStripsSentencePeriodsButKeepsDecimalsAndQuestions() {
+        var d = Desk()
+        d.w.style = TextStyle(allowPeriods: false, allowEllipses: true, informal: false, stripFillers: false)
+        d.begin(0); d.say(0, "Version 0.5 works.", 3); d.end(0, "Version 0.5 works.")
+        d.begin(1); d.end(1, "Are you sure? Yes.")
+        d.finish()
+        XCTAssertEqual(d.box, "Version 0.5 works Are you sure? Yes")
+    }
+
+    func testDisableEllipsesStripsUnicodeAndAsciiEllipses() {
+        var d = Desk()
+        d.w.style = TextStyle(allowPeriods: true, allowEllipses: false, informal: false, stripFillers: false)
+        d.begin(0); d.say(0, "Well... I think…", 3); d.end(0, "Well... I think… ... wait...what.")
+        d.finish()
+        XCTAssertEqual(d.box, "Well I think wait what.")
+    }
+
+    func testInformalModeReducesCapsAndPunctuationKeepsQuestionsAndEndPeriods() {
+        var d = Desk()
+        d.w.isOrdinaryWord = { ["Hey", "Sounds", "The", "Are", "We", "Check"].contains($0) }
+        d.w.wordCorrections.set("virut", to: "Virat")
+        d.w.style = TextStyle(allowPeriods: true, allowEllipses: true, informal: true, stripFillers: true)
+        d.begin(0)
+        d.end(0, "Um, Hey, sounds good! I'll check the API with Virut. Are you free?")
+        d.finish()
+        XCTAssertEqual(d.box, "hey sounds good I'll check the API with Virat. are you free?")
+
+        // Informal mode with auto periods turned off removes all sentence periods too.
+        var d2 = Desk()
+        d2.w.isOrdinaryWord = { ["Hey", "Are"].contains($0) }
+        d2.w.style = TextStyle(allowPeriods: false, allowEllipses: false, informal: true, stripFillers: true)
+        d2.begin(0); d2.end(0, "Hey, sounds good. Are you free?"); d2.finish()
+        XCTAssertEqual(d2.box, "hey sounds good are you free?")
+    }
+
+    func testStripFillersAcrossLivePassesAndPreservesRealWords() {
+        var d = Desk()
+        d.w.style = TextStyle(allowPeriods: true, allowEllipses: false, informal: false, stripFillers: true)
+        d.begin(0)
+        d.say(0, "Um,", 1)
+        XCTAssertEqual(d.box, "")
+        d.say(0, "Um, we think, uh, ah,", 5)
+        XCTAssertEqual(d.box, "We think")
+        d.end(0, "Um, we think, uh, ah, yes.")
+        d.finish()
+        XCTAssertEqual(d.box, "We think yes.")
+
+        // Measurements ("5 mm") and uppercase acronyms ("ER") are preserved.
+        var d2 = Desk()
+        d2.w.style = TextStyle(allowPeriods: true, allowEllipses: false, informal: false, stripFillers: true)
+        d2.begin(0); d2.end(0, "Send 5 mm to ER, hmm, erm, now."); d2.finish()
+        XCTAssertEqual(d2.box, "Send 5 mm to ER now.")
     }
 }
 
